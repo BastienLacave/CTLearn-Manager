@@ -1,6 +1,7 @@
 import fnmatch
 import glob
 from enum import Enum
+from pathlib import Path
 
 # from numba import njit
 # from astropy.coordinates import SkyCoord, AltAz
@@ -34,7 +35,6 @@ __all__ = [
     "ClusterConfiguration",
     "calc_flux_for_N_sigma",
     "find_68_percent_range",
-    "ClusterConfiguration",
     "ParticleType",
     "get_current_env",
     "DataSample",
@@ -49,6 +49,17 @@ __all__ = [
     "get_closest_rf_irf_files",
     "convert_irf_format",
     "produce_dl3",
+    "DEFAULT_CTLEARN_PREFIXES",
+    "MODEL_FILENAMES",
+    "decode_str",
+    "list_versioned_dirs",
+    "cwl_obj",
+    "deep_merge_dicts",
+    "merge_user_config",
+    "resolve_model_path",
+    "get_cwl_workflow_path",
+    "build_cwl_command",
+    "run_command",
 ]
 
 
@@ -136,13 +147,16 @@ def set_mpl_style(mplstyle_file: str = "CTLearnStyleLight.mplstyle"):
 
     from .. import resources
 
-    with pkg_resources.path(resources, "Outfit-Medium.ttf") as font_path:
+    with pkg_resources.as_file(
+        pkg_resources.files(resources).joinpath("Outfit-Medium.ttf")
+    ) as font_path:
         font_manager.fontManager.addfont(font_path)
-    font_manager.fontManager.addfont(font_path)
-    prop = font_manager.FontProperties(fname=font_path)
+        prop = font_manager.FontProperties(fname=font_path)
     rcParams["font.sans-serif"] = prop.get_name()
     rcParams["font.family"] = prop.get_name()
-    with pkg_resources.path(resources, mplstyle_file) as style_path:
+    with pkg_resources.as_file(
+        pkg_resources.files(resources).joinpath(mplstyle_file)
+    ) as style_path:
         plt.style.use(style_path)
     # plt.style.use('./resources/ctlearnStyle.mplstyle')
 
@@ -172,7 +186,9 @@ def get_dates_from_runs(runs):
 
     from .. import resources
 
-    with pkg_resources.path(resources, "LST_source_catalog.ecsv") as catalog_file:
+    with pkg_resources.as_file(
+        pkg_resources.files(resources).joinpath("LST_source_catalog.ecsv")
+    ) as catalog_file:
         catalog_table = Table.read(catalog_file, format="ascii.ecsv")
     dates_ = np.empty(len(runs))
     for i, run in enumerate(runs):
@@ -307,9 +323,10 @@ def get_user_confirmation(prompt: str):
         raise ValueError("Operation cancelled by the user.")
     
 
-def remove_model_from_index(model_nickname, MODEL_INDEX_FILE):
+def remove_model_from_index(model_nickname, MODEL_INDEX_FILE, confirm: bool = True):
     import h5py
-    get_user_confirmation(f"Are you sure you want to remove the model '{model_nickname}' from the index? (yes/no): ")
+    if confirm:
+        get_user_confirmation(f"Are you sure you want to remove the model '{model_nickname}' from the index? (yes/no): ")
     
 
     with h5py.File(MODEL_INDEX_FILE, "a") as f:
@@ -885,16 +902,30 @@ class DataSample:
                     f"File {file} is not an absolute path. Please provide absolute paths for the files."
                 )
             shower_parameters = read_table(file, "simulation/event/subarray/shower")
-            
-            pointing = read_table(file, "/configuration/telescope/pointing/tel_001")
-            # pointing = read_table(file, "dl1/monitoring/subarray/pointing")
-            # print(pointing.colnames)
             particle_id = np.unique(shower_parameters["true_shower_primary_id"])
-            
-            zenith_distance = np.unique(
-                90 * u.deg - pointing["telescope_pointing_altitude"].to(u.deg)
+
+            import h5py
+
+            with h5py.File(file, "r") as f:
+                if "/configuration/telescope/pointing/tel_001" in f:
+                    pt_path = "/configuration/telescope/pointing/tel_001"
+                elif "/configuration/telescope/pointing" in f and len(f["/configuration/telescope/pointing"]) > 0:
+                    first_tel = sorted(f["/configuration/telescope/pointing"].keys())[0]
+                    pt_path = f"/configuration/telescope/pointing/{first_tel}"
+                else:
+                    pt_path = "dl1/monitoring/subarray/pointing"
+
+            pointing = read_table(file, pt_path)
+            alt_col = next(
+                (c for c in ("telescope_pointing_altitude", "array_altitude", "altitude") if c in pointing.colnames),
+                pointing.colnames[0],
             )
-            azimuth = np.unique(pointing["telescope_pointing_azimuth"].to(u.deg))
+            az_col = next(
+                (c for c in ("telescope_pointing_azimuth", "array_azimuth", "azimuth") if c in pointing.colnames),
+                pointing.colnames[1],
+            )
+            zenith_distance = np.unique(90 * u.deg - pointing[alt_col].to(u.deg))
+            azimuth = np.unique(pointing[az_col].to(u.deg))
             assert len(zenith_distance) == 1, (
                 f"More than one zenith distance found in {file}"
             )
@@ -1377,12 +1408,6 @@ class CTLMDirectories:
         self.prediction_logs_directory = f"{self.logs_directory}/prediction_logs"
         self.post_processing_logs_directory = f"{self.logs_directory}/post_processing_logs"
         self.plots_directory = f"{self.project_directory}/plots/"
-        if len(glob.glob(f"{self.type_model_directory}/{self.tri_model_nickname}_type/{self.tri_model_nickname}_type_v*")) > 0:
-            self.latest_type_model_directory = np.sort(glob.glob(f"{self.type_model_directory}/{self.tri_model_nickname}_type/{self.tri_model_nickname}_type_v*"))[-1]
-        if len(glob.glob(f"{self.direction_model_directory}/{self.tri_model_nickname}_direction/{self.tri_model_nickname}_direction_v*")) > 0:
-            self.latest_direction_model_directory = np.sort(glob.glob(f"{self.direction_model_directory}/{self.tri_model_nickname}_direction/{self.tri_model_nickname}_direction_v*"))[-1]
-        if len(glob.glob(f"{self.energy_model_directory}/{self.tri_model_nickname}_energy/{self.tri_model_nickname}_energy_v*")) > 0:
-            self.latest_energy_model_directory = np.sort(glob.glob(f"{self.energy_model_directory}/{self.tri_model_nickname}_energy/{self.tri_model_nickname}_energy_v*"))[-1]
 
 
         
@@ -1400,6 +1425,26 @@ class CTLMDirectories:
         os.makedirs(self.prediction_logs_directory, exist_ok=True)
         os.makedirs(self.post_processing_logs_directory, exist_ok=True)
         os.makedirs(self.plots_directory, exist_ok=True)
+
+    def _latest_model_dir(self, base_dir: str, suffix: str) -> str | None:
+        """Return the latest versioned model directory for a reconstruction task."""
+        matches = list_versioned_dirs(
+            f"{base_dir}/{self.tri_model_nickname}_{suffix}",
+            f"{self.tri_model_nickname}_{suffix}",
+        )
+        return str(matches[-1]) if matches else None
+
+    @property
+    def latest_type_model_directory(self) -> str | None:
+        return self._latest_model_dir(self.type_model_directory, "type")
+
+    @property
+    def latest_direction_model_directory(self) -> str | None:
+        return self._latest_model_dir(self.direction_model_directory, "direction")
+
+    @property
+    def latest_energy_model_directory(self) -> str | None:
+        return self._latest_model_dir(self.energy_model_directory, "energy")
 
         # self.exported_curves_directory = self.project_directory / "exported_curves"
 
@@ -1481,81 +1526,37 @@ class CTLMDirectories:
         
         return self.get_irf_files(closest_zenith, closest_azimuth, cuts)
 
-    def get_closest_rf_irf_files(zenith:float, cuts:Cuts=None):
-        """
-        Get the closest IRF files for the given zenith and azimuth.
-        :param zenith: The zenith angle in degrees.
-        :type zenith: float
-        :param azimuth: The azimuth angle in degrees.
-        :type azimuth: float
-        :param cuts: The cuts to apply.
-        :type cuts: Cuts
-        :return: A dictionary with the closest IRF files.
-        :rtype: dict
-        """
-        import glob
-        from pathlib import Path
-        from .. import resources
-        import importlib.resources as pkg_resources
-
-
-        assert cuts.cut_type == CutType.EFFICIENCY_OPTIMIZED, "RF IRFs are only available for EFFICIENCY_OPTIMIZED cuts."
-
-        available_rf_irf_zeniths = [10, 23.63, 32.06, 43.2]
-        efficiency = cuts.efficiency_gammaness
-
-        with pkg_resources.path(resources, "LST_source_catalog.ecsv") as catalog_file:
-            catalog_table = Table.read(catalog_file, format="ascii.ecsv")
-
-        zeniths = available_rf_irf_zeniths
-
-
-        match = np.argmin(
-            np.abs(zeniths - zenith)
-        )
-
-        closest_zenith = zeniths[match] * u.deg
-        # /home/bastien.lacave/PhD/Software/CTLM/CTLearn-Manager/src/ctlearn_manager/resources/irfs_zen_10.00_gh-eff_0.4.fits.gz
-        
-        return pkg_resources.path(resources, f"irfs_zen_{closest_zenith}_gh-eff_{efficiency}.fits.gz")
-
-
     @u.quantity_input(zenith=u.deg, azimuth=u.deg)
-    def get_dl2_mc_directory(self, particle_type: ParticleType, zenith:float, azimuth:float):
-        # print(f"{self.dl2_mc_directory}/{particle_type.value}/{zenith.value:.3f}_{azimuth.value:.3f}")
+    def get_dl2_mc_directory(self, particle_type: ParticleType, zenith: float, azimuth: float):
         return f"{self.dl2_mc_directory}/{particle_type.value}/{zenith.value:.3f}_{azimuth.value:.3f}"
 
     @u.quantity_input(zenith=u.deg, azimuth=u.deg)
-    def get_dl2_mc_merged_directory(self, particle_type: ParticleType, zenith:float, azimuth:float):
-        # print(f"{self.dl2_mc_directory}/{particle_type.value}/{zenith.value:.3f}_{azimuth.value:.3f}/merged")
+    def get_dl2_mc_merged_directory(self, particle_type: ParticleType, zenith: float, azimuth: float):
         return f"{self.dl2_mc_directory}/{particle_type.value}/{zenith.value:.3f}_{azimuth.value:.3f}/merged"
-    
+
     @u.quantity_input(zenith=u.deg, azimuth=u.deg)
-    def get_dl2_mc_files(self, zenith:float, azimuth:float, particle_types: list[ParticleType] = [
+    def get_dl2_mc_files(
+        self,
+        zenith: float,
+        azimuth: float,
+        particle_types: list[ParticleType] = [
             ParticleType.GAMMA_POINT,
             ParticleType.PROTON,
-        ],  merged: bool = None):
-
+        ],
+        merged: bool = None,
+    ):
         dl2_files = {}
-
         for particle_type in particle_types:
-            if not merged:
-                dl2_directory = self.get_dl2_mc_directory(particle_type, zenith, azimuth)
-            else:
-                dl2_directory = self.get_dl2_mc_merged_directory(particle_type, zenith, azimuth)
-
-            _dl2_files = sorted(glob.glob(f"{dl2_directory}/*.h5"))
-            # if len(_dl2_files) == 0:
-            #     if merged:
-            #         raise FileNotFoundError(
-            #             f"No DL2 files found for {particle_type.value} at zenith {zenith.value}° and azimuth {azimuth.value}°."
-            #         )
-            #     else:
-            #         dl2_directory = self.get_dl2_mc_directory(particle_type, zenith, azimuth)
-            #         _dl2_files = glob.glob(f"{dl2_directory}/*.h5")
-            if len(_dl2_files) > 0:
+            dl2_directory = (
+                self.get_dl2_mc_merged_directory(particle_type, zenith, azimuth)
+                if merged
+                else self.get_dl2_mc_directory(particle_type, zenith, azimuth)
+            )
+            _dl2_files = sorted(
+                f for f in glob.glob(f"{dl2_directory}/*.h5") if not f.endswith(".dl1.h5")
+            )
+            if _dl2_files:
                 dl2_files[particle_type.value] = _dl2_files
-        
         return dl2_files
     
     # @u.quantity_input(zenith=u.deg, azimuth=u.deg)
@@ -1632,7 +1633,9 @@ def get_closest_rf_irf_files(zenith:float, cuts:Cuts=None):
     available_rf_irf_zeniths = np.array([10, 23.63, 32.06, 43.2])
     efficiency = cuts.efficiency_gammaness
 
-    with pkg_resources.path(resources, "LST_source_catalog.ecsv") as catalog_file:
+    with pkg_resources.as_file(
+        pkg_resources.files(resources).joinpath("LST_source_catalog.ecsv")
+    ) as catalog_file:
         catalog_table = Table.read(catalog_file, format="ascii.ecsv")
 
     zeniths = available_rf_irf_zeniths
@@ -1645,7 +1648,9 @@ def get_closest_rf_irf_files(zenith:float, cuts:Cuts=None):
     closest_zenith = zeniths[match] * u.deg
     # /home/bastien.lacave/PhD/Software/CTLM/CTLearn-Manager/src/ctlearn_manager/resources/irfs_zen_10.00_gh-eff_0.4.fits.gz
     
-    return pkg_resources.path(resources, f"irfs_zen_{closest_zenith.value:.2f}_gh-eff_{efficiency}.fits.gz")
+    return pkg_resources.as_file(
+        pkg_resources.files(resources).joinpath(f"irfs_zen_{closest_zenith.value:.2f}_gh-eff_{efficiency}.fits.gz")
+    )
 
         
 def convert_irf_format(irf_file, cuts_file, output_file):
@@ -1882,3 +1887,157 @@ def produce_dl3(
     success = os.system(cmd)
     if success != 0:
         print(f"Error creating DL3 index files in {output_dl3_directory}.")
+
+
+DEFAULT_CTLEARN_PREFIXES = {
+    "type": "CTLearnClassifier",
+    "energy": "CTLearnRegressor",
+    "cameradirection": "CTLearnCameraReconstructor",
+    "skydirection": "CTLearnSkyReconstructor",
+    "all": "CTLearn",
+}
+MODEL_FILENAMES = {
+    "keras": "ctlearn_model.keras",
+    "pytorch": "ctlearn_model.pth",
+}
+
+
+def decode_str(val) -> str:
+    """Decode bytes/numpy byte strings to UTF-8 str."""
+    return val.decode("utf-8") if isinstance(val, (bytes, np.bytes_)) else str(val)
+
+
+def list_versioned_dirs(base_dir: str | Path, prefix: str) -> list[Path]:
+    """Return sorted versioned model subdirectories matching ``{prefix}_v<N>``."""
+    base = Path(base_dir)
+    if not base.is_dir():
+        return []
+    dirs = [
+        p
+        for p in base.glob(f"{prefix}_v*")
+        if p.is_dir() and p.name.rsplit("_v", 1)[-1].isdigit()
+    ]
+    return sorted(dirs, key=lambda p: int(p.name.rsplit("_v", 1)[-1]))
+
+
+def cwl_obj(path: str | Path, cls: str = "File") -> dict:
+    """Build a CWL File or Directory input mapping with a resolved absolute path."""
+    return {"class": cls, "path": str(Path(path).expanduser().resolve())}
+
+
+def deep_merge_dicts(base: dict, override: dict) -> dict:
+    """Recursively merge ``override`` onto a copy of ``base``."""
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def merge_user_config(base: dict, user_config_file: str | Path | None) -> tuple[dict, list[str]]:
+    """Merge a JSON/YAML user config onto ``base``, or defer non-YAML config to CLI."""
+    if user_config_file is None:
+        return base, []
+    cfg_path = Path(user_config_file).expanduser().resolve()
+    if cfg_path.suffix.lower() in (".json", ".yml", ".yaml"):
+        import yaml
+
+        loaded = yaml.safe_load(cfg_path.read_text()) or {}
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected a mapping in config file {cfg_path}")
+        return deep_merge_dicts(base, loaded), []
+    return base, [str(cfg_path)]
+
+
+def resolve_model_path(model_dir_or_file: str | Path, framework: str = "keras") -> Path:
+    """Resolve a trained CTLearn model path strictly within the target framework."""
+    fw = framework.lower()
+    if fw not in MODEL_FILENAMES:
+        raise ValueError(
+            f"Unsupported framework '{framework}'. Expected 'keras' or 'pytorch'."
+        )
+    p = Path(model_dir_or_file)
+    candidates = (
+        (MODEL_FILENAMES["keras"], "ctlearn_model.h5", "ctlearn_model.cpk")
+        if fw == "keras"
+        else (MODEL_FILENAMES["pytorch"], "ctlearn_model.pt")
+    )
+    allowed_suffixes = (".keras", ".h5", ".cpk") if fw == "keras" else (".pth", ".pt")
+    if (
+        p.is_file()
+        or (not p.exists() and p.suffix in allowed_suffixes)
+        or (fw == "keras" and p.is_dir() and (p.suffix == ".cpk" or (p / "saved_model.pb").exists()))
+    ):
+        return p
+    return next((p / c for c in candidates if (p / c).exists()), p / MODEL_FILENAMES[fw])
+
+
+def get_cwl_workflow_path(workflow_name: str) -> Path:
+    """Return the filesystem path to a shipped CTLearn CWL workflow."""
+    import importlib.resources as pkg_resources
+
+    wf_path = Path(str(pkg_resources.files("ctlearn.workflows").joinpath(workflow_name)))
+    if not wf_path.is_file():
+        raise FileNotFoundError(
+            f"CWL workflow '{workflow_name}' not found in ctlearn.workflows."
+        )
+    return wf_path
+
+
+def build_cwl_command(
+    workflow_name: str,
+    inputs: dict,
+    inputs_file: str | Path,
+    outdir: str | Path,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """Write a CWL job inputs YAML file and return the cwltool command argv."""
+    import yaml
+
+    inputs_path = Path(inputs_file)
+    inputs_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(inputs_path, "w") as f:
+        yaml.safe_dump(inputs, f, sort_keys=False)
+    return [
+        "cwltool",
+        "--no-container",
+        "--outdir",
+        str(outdir),
+        *(extra_args or []),
+        str(get_cwl_workflow_path(workflow_name)),
+        str(inputs_path),
+    ]
+
+
+def run_command(
+    cmd: list[str] | str,
+    cluster_configuration: ClusterConfiguration | None = None,
+    job_name: str = "ctlearn_job",
+    log_dir: str | Path = ".",
+) -> int:
+    """Execute a command locally via subprocess or submit it to SLURM."""
+    import os
+    import shlex
+    import subprocess
+    import sys
+
+    cmd_str = shlex.join(cmd) if isinstance(cmd, list) else cmd
+    print(cmd_str)
+    if cluster_configuration is not None and cluster_configuration.use_cluster:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        sbatch_file = cluster_configuration.write_sbatch_script(
+            job_name, cmd_str, str(log_dir)
+        )
+        proc = subprocess.run(["sbatch", sbatch_file], check=False)
+    else:
+        env = os.environ.copy()
+        bin_dir = str(Path(sys.executable).parent)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        proc = subprocess.run(cmd, shell=isinstance(cmd, str), env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed with exit code {proc.returncode}: {cmd_str}"
+        )
+    return proc.returncode

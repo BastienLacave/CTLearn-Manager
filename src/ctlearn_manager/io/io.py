@@ -2,11 +2,7 @@ import astropy.units as u
 import numpy as np
 from numba import njit
 
-from ..model_manager import CTLearnModelManager
-from ..utils.utils import ClusterConfiguration, CTLMDirectories
-
 __all__ = [
-    # "load_model_from_index",
     "load_DL2_data_MC",
     "load_DL2_data",
     "load_DL2_data_RF",
@@ -14,90 +10,122 @@ __all__ = [
 ]
 
 
-# def load_model_from_index(
-#     model_nickname, MODEL_INDEX_FILE, cluser_config=ClusterConfiguration()
-# ):
-#     # models_table = QTable.read(MODEL_INDEX_FILE)
-#     # model_index = np.where(models_table['model_nickname'] == model_nickname)[0][0]
-#     model_parameters = {"model_nickname": model_nickname}
-#     from astropy.io.misc.hdf5 import read_table_hdf5
+def _resolve_dl2_table(h5file, subpath: str, task: str, reco_method: str, tel_suffix: str = ""):
+    """Return (table_path, column_prefix) supporting CTLearn >=0.12 and legacy layouts."""
+    tel_part = f"/{tel_suffix}" if tel_suffix else ""
+    if reco_method == "CTLearn":
+        v12_candidates = {
+            "type": [("particle_type", "CTLearnClassifier")],
+            "energy": [("energy", "CTLearnRegressor")],
+            "geometry": [
+                ("geometry", "CTLearnSkyReconstructor"),
+                ("geometry", "CTLearnCameraReconstructor"),
+            ],
+        }.get(task, [])
+        for group, prefix in v12_candidates:
+            path = f"dl2/event/{subpath}/{group}/{prefix}{tel_part}"
+            if path in h5file:
+                return path, prefix
+    legacy_group = "classification" if task == "type" else task
+    legacy_path = f"dl2/event/{subpath}/{legacy_group}/{reco_method}{tel_part}"
+    if legacy_path in h5file:
+        return legacy_path, reco_method
+    return None, None
 
-#     try:
-#         read_table_hdf5(f"{MODEL_INDEX_FILE}", path=f"{model_nickname}/parameters")
-#     except:
-#         raise ValueError(f"Model {model_nickname} not found in {MODEL_INDEX_FILE}")
-#     model = CTLearnModelManager(
-#         model_parameters,
-#         CTLMDirectories(model_nickname)
-#         load=True,
-#         cluster_configuration=cluser_config,
-#     )
-#     return model
+
+def _read_pointing_table(input_file, subarray_string: str, tel_id_string: str):
+    import h5py
+    from ctapipe.io import read_table
+
+    primary = f"dl1/monitoring/{subarray_string}/pointing"
+    if tel_id_string:
+        primary = f"{primary}/{tel_id_string}"
+    target = primary
+    with h5py.File(input_file, "r") as h5f:
+        if primary not in h5f:
+            if "dl1/monitoring/subarray/pointing" in h5f:
+                target = "dl1/monitoring/subarray/pointing"
+            elif "dl1/monitoring/telescope/pointing" in h5f and len(h5f["dl1/monitoring/telescope/pointing"]) > 0:
+                first_tel = sorted(h5f["dl1/monitoring/telescope/pointing"].keys())[0]
+                target = f"dl1/monitoring/telescope/pointing/{first_tel}"
+    return read_table(input_file, target)
+
+
+def _stack_pointing(table, pointing):
+    """Horizontally stack compatible pointing columns without colliding on key columns."""
+    extra_pt = pointing[[c for c in pointing.colnames if c not in table.colnames]]
+    if len(extra_pt.colnames) == 0:
+        return table
+    if len(extra_pt) == len(table):
+        from astropy.table import hstack
+
+        return hstack([table, extra_pt])
+    if len(extra_pt) == 1:
+        from astropy.table import hstack, Table
+
+        repeated = Table({c: np.repeat(extra_pt[c], len(table)) for c in extra_pt.colnames})
+        return hstack([table, repeated])
+    return table
+
+
+def _prepare_dl2_inputs(input_file, DL2DataProcessor):
+    """Resolve pointing table, DL2 table paths, and optional DL1 parameters path."""
+    import h5py
+
+    tel_id = DL2DataProcessor.telescope_id
+    if isinstance(tel_id, (list, tuple, np.ndarray)):
+        tel_id = tel_id[0]
+    reco_method = DL2DataProcessor.reconstruction_method
+    tel = f"tel_{tel_id:03d}"
+
+    pointing = _read_pointing_table(input_file, "telescope", tel)
+    pointing.sort("time")
+    with h5py.File(input_file, "r") as h5f:
+        table_paths = {
+            key: p
+            for key, task in (("classification", "type"), ("energy", "energy"), ("geometry", "geometry"))
+            if (p := _resolve_dl2_table(h5f, "subarray", task, reco_method)[0]) is not None
+        }
+        dl1_path = f"dl1/event/telescope/parameters/{tel}"
+        if dl1_path in h5f and not isinstance(DL2DataProcessor.telescope_id, (list, tuple, np.ndarray)):
+            table_paths["dl1"] = dl1_path
+        lengths = {k: len(h5f[p]) for k, p in table_paths.items()}
+    return pointing, reco_method, table_paths, lengths
 
 
 def load_DL2_data_MC(input_file, tel_id=None):
+    import h5py
     from astropy.table import hstack, join
     from ctapipe.io import read_table
 
-    subarray_string = "subarray" if tel_id == None else "telescope"
-    tel_id_string = "" if tel_id == None else f"tel_{tel_id:03d}"
-    pointing = read_table(
-        input_file, f"dl1/monitoring/{subarray_string}/pointing/{tel_id_string}"
-    )
-    key_tel = "" if tel_id == None else "tel_"
+    subarray_string = "subarray" if tel_id is None else "telescope"
+    tel_id_string = "" if tel_id is None else f"tel_{tel_id:03d}"
+    pointing = _read_pointing_table(input_file, subarray_string, tel_id_string)
+    key_tel = "" if tel_id is None else "tel_"
 
     dl2_tables = []
-
-    try:
-        dl2_classification = read_table(
-            input_file,
-            f"dl2/event/{subarray_string}/classification/CTLearn/{tel_id_string}",
-        )
-        dl2_classification = hstack([dl2_classification, pointing])
-        dl2_classification = dl2_classification[
-            ~np.isnan(dl2_classification[f"CTLearn_{key_tel}prediction"])
+    with h5py.File(input_file, "r") as h5f:
+        resolved = [
+            (task, col, *_resolve_dl2_table(h5f, subarray_string, task, "CTLearn", tel_id_string))
+            for task, col in (("type", "prediction"), ("energy", "energy"), ("geometry", "alt"))
         ]
-        dl2_tables.append(dl2_classification)
-    except:
-        print(
-            f"Classification table not found for dl2/event/{subarray_string}/classification/CTLearn/{tel_id_string}"
-        )
 
-    try:
-        dl2_energy = read_table(
-            input_file, f"dl2/event/{subarray_string}/energy/CTLearn/{tel_id_string}"
-        )
+    for task, col, table_path, prefix in resolved:
+        if table_path is None:
+            print(f"{task.title()} table not found for {subarray_string} ({tel_id_string or 'subarray'})")
+            continue
+        table = read_table(input_file, table_path)
         if len(dl2_tables) == 0:
-            dl2_energy = hstack([dl2_energy, pointing])
-        dl2_energy = dl2_energy[~np.isnan(dl2_energy[f"CTLearn_{key_tel}energy"])]
-        dl2_tables.append(dl2_energy)
-    except:
-        print(
-            f"Energy table not found for dl2/event/{subarray_string}/energy/CTLearn/{tel_id_string}"
-        )
+            table = _stack_pointing(table, pointing)
+        table = table[~np.isnan(table[f"{prefix}_{key_tel}{col}"])]
+        dl2_tables.append(table)
 
-    try:
-        dl2_geometry = read_table(
-            input_file, f"dl2/event/{subarray_string}/geometry/CTLearn/{tel_id_string}"
-        )
-        if len(dl2_tables) == 0:
-            dl2_geometry = hstack([dl2_geometry, pointing])
-        dl2_geometry = dl2_geometry[~np.isnan(dl2_geometry[f"CTLearn_{key_tel}alt"])]
-        dl2_tables.append(dl2_geometry)
-    except:
-        print(
-            f"Geometry table not found for dl2/event/{subarray_string}/geometry/CTLearn/{tel_id_string}"
-        )
-    # dl2 = join(dl2_classification, dl2_energy, keys=["obs_id", "event_id"])
-    # dl2 = join(dl2, dl2_geometry, keys=["obs_id", "event_id"])
-    if len(dl2_tables) > 0:
+    if dl2_tables:
         dl2 = dl2_tables[0]
         for table in dl2_tables[1:]:
             dl2 = join(dl2, table, keys=["obs_id", "event_id"])
-    else:
-        raise ValueError("No DL2 tables found")
-
-    return dl2
+        return dl2
+    raise ValueError("No DL2 tables found")
 
 
 def load_true_shower_parameters(input_file):
@@ -119,46 +147,15 @@ def compute_diff(arr):
 
 def load_DL2_data_chunked(input_file, DL2DataProcessor, chunk_size=10000):
     """Load DL2 data in chunks to avoid memory issues."""
-    tel_id = DL2DataProcessor.telescope_id
-    reco_method = DL2DataProcessor.reconstruction_method
-    path_dl2 = "subarray"
-    path_dl1 = "telescope"
-    tel = f"tel_{tel_id:03d}"
-    
-    from astropy.table import hstack, join, vstack
+    from astropy.table import join, vstack
     from ctapipe.io import read_table
-    
-    # Load pointing data (usually smaller) - we'll join this later more efficiently
-    pointing = read_table(input_file, f"dl1/monitoring/{path_dl1}/pointing/tel_{tel_id:03d}")
-    pointing.sort("time")
-    
-    # Get table info to determine total rows
-    def get_table_length(table_path):
-        try:
-            # Read just one row to get structure and check if table exists
-            test_table = read_table(input_file, table_path, start=0, stop=1)
-            # Get full table info
-            import h5py
-            with h5py.File(input_file, 'r') as f:
-                return len(f[table_path])
-        except:
-            return 0
-    
-    # Check which tables exist and get their lengths
-    tables_info = {}
-    table_paths = {
-        'classification': f"dl2/event/{path_dl2}/classification/{reco_method}/",
-        'energy': f"dl2/event/{path_dl2}/energy/{reco_method}/", 
-        'geometry': f"dl2/event/{path_dl2}/geometry/{reco_method}/",
-        'dl1': f"dl1/event/{path_dl1}/parameters/{tel}"
+
+    pointing, _, table_paths, lengths = _prepare_dl2_inputs(input_file, DL2DataProcessor)
+    tables_info = {
+        k: {"path": p, "length": lengths[k]}
+        for k, p in table_paths.items()
+        if lengths[k] > 0
     }
-    
-    for table_name, path in table_paths.items():
-        length = get_table_length(path)
-        if length > 0:
-            tables_info[table_name] = {'path': path, 'length': length}
-            print(f"Found {table_name} table with {length} rows")
-    
     if not tables_info:
         raise ValueError("No DL2 tables found")
     
@@ -178,16 +175,16 @@ def load_DL2_data_chunked(input_file, DL2DataProcessor, chunk_size=10000):
         
         # Load each available table chunk
         for table_name, info in tables_info.items():
-            if stop > info['length']:
+            if start >= info["length"]:
                 continue
-                
+            chunk_stop = min(stop, info["length"])
             try:
-                if table_name == 'dl1':
-                    chunk_table = read_table(input_file, info['path'], start=start, stop=stop)[
+                if table_name == "dl1":
+                    chunk_table = read_table(input_file, info["path"], start=start, stop=chunk_stop)[
                         ["obs_id", "event_id", "hillas_intensity"]
                     ]
                 else:
-                    chunk_table = read_table(input_file, info['path'], start=start, stop=stop)
+                    chunk_table = read_table(input_file, info["path"], start=start, stop=chunk_stop)
                 
                 if len(chunk_tables) == 0:
                     chunk_tables.append(chunk_table)
@@ -215,37 +212,32 @@ def load_DL2_data_chunked(input_file, DL2DataProcessor, chunk_size=10000):
     # Add pointing data by joining on obs_id or using a more memory-efficient method
     # Instead of hstack, we'll add pointing columns manually to avoid broadcasting issues
     print("Adding pointing data...")
-    
-    # Create arrays for pointing data that match dl2 length
-    n_events = len(dl2)
-    pointing_cols = {}
-    
-    # For each pointing column, create an array of the right size
-    for col_name in pointing.colnames:
-        if col_name not in ['obs_id']:  # Don't duplicate obs_id
-            # Initialize with NaN or appropriate default
-            if hasattr(pointing[col_name], 'unit'):
-                pointing_cols[col_name] = np.full(n_events, np.nan) * pointing[col_name].unit
-            else:
-                pointing_cols[col_name] = np.full(n_events, np.nan, dtype=pointing[col_name].dtype)
-    
-    # Fill in pointing data for matching obs_ids
-    unique_obs_ids = np.unique(dl2['obs_id'])
-    for obs_id in unique_obs_ids:
-        # Find matching rows in pointing data
-        pointing_mask = pointing['obs_id'] == obs_id
-        if np.any(pointing_mask):
-            # Get the first matching pointing entry (or implement more sophisticated matching)
-            pointing_row = pointing[pointing_mask][0]
-            # Find matching rows in dl2
-            dl2_mask = dl2['obs_id'] == obs_id
-            # Fill in the pointing data
-            for col_name in pointing_cols.keys():
-                pointing_cols[col_name][dl2_mask] = pointing_row[col_name]
-    
-    # Add the pointing columns to dl2
-    for col_name, col_data in pointing_cols.items():
-        dl2[col_name] = col_data
+    if "obs_id" in pointing.colnames:
+        n_events = len(dl2)
+        pointing_cols = {}
+        for col_name in pointing.colnames:
+            if col_name != "obs_id":
+                col = pointing[col_name]
+                if hasattr(col, "unit") and col.unit is not None:
+                    pointing_cols[col_name] = np.full(n_events, np.nan) * col.unit
+                elif hasattr(col, "jd"):
+                    from astropy.time import Time
+
+                    pointing_cols[col_name] = Time(np.zeros(n_events), format="jd", scale=col.scale)
+                else:
+                    pointing_cols[col_name] = np.full(n_events, np.nan, dtype=col.dtype)
+
+        for obs_id in np.unique(dl2["obs_id"]):
+            pointing_mask = pointing["obs_id"] == obs_id
+            if np.any(pointing_mask):
+                pointing_row = pointing[pointing_mask][0]
+                dl2_mask = dl2["obs_id"] == obs_id
+                for col_name in pointing_cols:
+                    pointing_cols[col_name][dl2_mask] = pointing_row[col_name]
+        for col_name, col_data in pointing_cols.items():
+            dl2[col_name] = col_data
+    else:
+        dl2 = _stack_pointing(dl2, pointing)
     
     dl2.sort("time")
 
@@ -261,131 +253,44 @@ def load_DL2_data(input_file, DL2DataProcessor, use_chunking=False, chunk_size=1
     """Load DL2 data with optional chunking for memory efficiency."""
     if use_chunking:
         return load_DL2_data_chunked(input_file, DL2DataProcessor, chunk_size)
-    
-    # Original implementation for backward compatibility
-    tel_id = DL2DataProcessor.telescope_id
-    reco_method = DL2DataProcessor.reconstruction_method
-    path_dl2 = "subarray"
-    path_dl1 = "telescope"
-    tel = f"tel_{tel_id:03d}"
-    
-    from astropy.table import hstack, join
+
+    from astropy.table import join
     from ctapipe.io import read_table
 
-    # pointing = read_table(input_file, f"dl1/monitoring/{path}/pointing/{tel}")
-    pointing = read_table(input_file, f"dl1/monitoring/{path_dl1}/pointing/tel_{tel_id:03d}")
-    # pointing = read_table_hdf5(input_file, path=f"dl1/monitoring/{path}/pointing/{tel}")
-    pointing.sort("time")
-
+    pointing, reco_method, table_paths, _ = _prepare_dl2_inputs(input_file, DL2DataProcessor)
     dl2 = None
+    for key in ("classification", "energy", "geometry"):
+        table_path = table_paths.get(key)
+        if table_path is None:
+            print(f"{key.title()} table not found for {reco_method}/")
+            continue
+        print(table_path)
+        part = read_table(input_file, table_path)
+        dl2 = join(dl2, part, keys=["obs_id", "event_id"]) if dl2 is not None else part
 
-    try:
-        print(f"dl2/event/{path_dl2}/classification/{reco_method}/")
-        dl2_classification = read_table(
-            input_file, f"dl2/event/{path_dl2}/classification/{reco_method}/"
-        )
-        dl2 = dl2_classification
-    except:
-        print(f"Classification table not found for {reco_method}/")
-
-    try:
-        print(f"dl2/event/{path_dl2}/energy/{reco_method}/")
-        dl2_energy = read_table(
-            input_file, f"dl2/event/{path_dl2}/energy/{reco_method}/"
-        )
-        dl2 = (
-            join(dl2, dl2_energy, keys=["obs_id", "event_id"])
-            if dl2 is not None
-            else dl2_energy
-        )
-    except:
-        print(f"Energy table not found for {reco_method}/")
-
-    try:
-        print(f"dl2/event/{path_dl2}/energy/{reco_method}/")
-        dl2_geometry = read_table(
-            input_file, f"dl2/event/{path_dl2}/geometry/{reco_method}/"
-        )
-        dl2 = (
-            join(dl2, dl2_geometry, keys=["obs_id", "event_id"])
-            if dl2 is not None
-            else dl2_geometry
-        )
-    except:
-        print(f"Geometry table not found for {reco_method}/")
-
-    dl1 = read_table(input_file, f"dl1/event/{path_dl1}/parameters/{tel}")[
-        ["obs_id", "event_id", "hillas_intensity"]
-    ]
-    dl2 = join(dl2, dl1, keys=["obs_id", "event_id"]) if dl2 is not None else dl1
+    if "dl1" in table_paths:
+        dl1 = read_table(input_file, table_paths["dl1"])[
+            ["obs_id", "event_id", "hillas_intensity"]
+        ]
+        dl2 = join(dl2, dl1, keys=["obs_id", "event_id"]) if dl2 is not None else dl1
+    elif dl2 is None:
+        raise ValueError("No DL2 tables found")
 
     dl2.sort("event_id")
-    dl2 = hstack([dl2, pointing])
+    dl2 = _stack_pointing(dl2, pointing)
     dl2.sort("time")
 
     print("Computing time differences...")
-    t_diff = compute_diff(dl2["time"].to_value("unix"))
-    dl2["delta_t"] = t_diff
-
+    dl2["delta_t"] = compute_diff(dl2["time"].to_value("unix"))
     print(f"Loaded {len(dl2)} events")
     return dl2
 
 
-# def load_DL2_data(input_file, DL2DataProcessor):
-#     tel_id = DL2DataProcessor.telescope_id
-#     reco_method = DL2DataProcessor.reconstruction_method
-#     path = "subarray" if DL2DataProcessor.stereo else "telescope"
-#     tel = f"tel_{tel_id:03d}" if DL2DataProcessor.stereo else f"tel_{tel_id:03d}"
-#     from ctapipe.io import read_table
-#     from astropy.table import (join, hstack)
-#     pointing = read_table(input_file, f"dl1/monitoring/{path}/pointing/{tel}")
-#     pointing.sort('time')
-#     dl2_classification = read_table(input_file, f"dl2/event/{path}/classification/{reco_method}/{tel}")
-#     dl2_energy = read_table(input_file, f"dl2/event/{path}/energy/{reco_method}/{tel}")
-#     dl2_geometry = read_table(input_file, f"dl2/event/{path}/geometry/{reco_method}/{tel}")
-#     dl1 = read_table(input_file, f"dl1/event/{path}/parameters/{tel}")[["obs_id", "event_id", "hillas_intensity"]]
-#     dl2 = join(dl2_classification, dl2_energy, keys=["obs_id", "event_id"])
-#     dl2 = join(dl2, dl2_geometry, keys=["obs_id", "event_id"])
-#     dl2 = join(dl2, dl1, keys=["obs_id", "event_id"])
-#     dl2.sort('event_id')
-#     dl2 = hstack([dl2, pointing])
-#     dl2.sort('time')
-#     # times = np.array(dl2['time'])
-#     print("Computing time differences...")
-#     # t_diff = np.diff(dl2['time'])#.to_value('unix')
-#     # t_diff = np.insert(t_diff, 0, TimeDelta(0*u.s, format='jd', scale='tai'))  # Insert 0 at the beginning to align with the original times array
-#     t_diff = compute_diff(dl2['time'].to_value('unix'))
-#     dl2['delta_t'] = t_diff
-#     print(f"Loaded {len(dl2)} events")
-#     return dl2
-
-
 def load_DL2_data_RF(input_file, DL2DataProcessor):
-    # tel_id = DL2DataProcessor.telescope_id
-    # reco_method = DL2DataProcessor.reconstruction_method
     path = "subarray" if DL2DataProcessor.stereo else "telescope"
-    # tel = f"tel_{tel_id:03d}" if DL2DataProcessor.stereo else f"tel_{tel_id:03d}"
     from ctapipe.io import read_table
 
-    # from astropy.table import (join, hstack)
-    # pointing = read_table(input_file, f"dl1/monitoring/{path}/pointing/{tel}")
-    # pointing.sort('time')
     dl2 = read_table(input_file, f"dl2/event/{path}/parameters/LST_LSTCam")
-    # dl1 = read_table(input_file, f"dl1/event/{path}/parameters/{tel}")[["obs_id", "event_id", "hillas_intensity"]]
-    # dl2 = join(dl2_classification, dl2_energy, keys=["obs_id", "event_id"])
-    # dl2 = join(dl2, dl2_geometry, keys=["obs_id", "event_id"])
-    # dl2 = join(dl2, dl1, keys=["obs_id", "event_id"])
-    # dl2.sort('event_id')
-    # dl2 = hstack([dl2, pointing])
-    # dl2.sort('time')
-    # # times = np.array(dl2['time'])
-    # print("Computing time differences...")
-    # # t_diff = np.diff(dl2['time'])#.to_value('unix')
-    # # t_diff = np.insert(t_diff, 0, TimeDelta(0*u.s, format='jd', scale='tai'))  # Insert 0 at the beginning to align with the original times array
-    # t_diff = compute_diff(dl2['time'].to_value('unix'))
-    # dl2['delta_t'] = t_diff
-    # print(f"Loaded {len(dl2)} events")
-    # print(dl2.columns)
 
     useful_cols = [
         "obs_id",

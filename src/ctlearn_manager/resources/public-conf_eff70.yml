@@ -13,16 +13,16 @@ EventSelectionOptimizer:
   optimization_algorithm: "PercentileCuts"  # Alternative: "PercentileCuts" "PointSourceSensitivityOptimizer"
 
 EventPreprocessor:
-  energy_reconstructor: "CTLearn"
-  geometry_reconstructor: "CTLearn"
-  gammaness_classifier: "CTLearn"
+  energy_reconstructor: "CTLearnRegressor"
+  geometry_reconstructor: "CTLearnSkyReconstructor"
+  gammaness_reconstructor: "CTLearnClassifier"
 
   EventQualityQuery:
     quality_criteria:
-      # - ["multiplicity", "np.count_nonzero(CTLearn_telescopes,axis=1) == 1"]
-      - ["valid classifier", "CTLearn_is_valid"]
-      - ["valid geom reco", "CTLearn_is_valid"]
-      - ["valid energy reco", "CTLearn_is_valid"]
+      # - ["multiplicity", "np.count_nonzero(CTLearnClassifier_telescopes,axis=1) == 1"]
+      - ["valid classifier", "CTLearnClassifier_is_valid"]
+      - ["valid geom reco", "CTLearnSkyReconstructor_is_valid"]
+      - ["valid energy reco", "CTLearnRegressor_is_valid"]
 
 DefaultRecoEnergyBins:
   reco_energy_min: 0.02 TeV
