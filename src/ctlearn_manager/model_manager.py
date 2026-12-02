@@ -7,22 +7,24 @@ This class is designed to manage CTLearn models, providing functionalities for i
 import ast
 from pathlib import Path
 
-
 import astropy.units as u
 import numpy as np
 from astropy.table import QTable
 
 from ctlearn_manager.utils.utils import (
     ClusterConfiguration,
-    Cuts,
-    DataSample,
-    IRFType,
-    ParticleType,
-    get_irf_type_from_config,
-    remove_row_from_table_utils,
-    set_mpl_style,
     CTLMDirectories,
+    DataSample,
+    ParticleType,
+    build_cwl_command,
+    cwl_obj,
+    decode_str,
     get_color,
+    list_versioned_dirs,
+    merge_user_config,
+    remove_row_from_table_utils,
+    resolve_model_path,
+    run_command,
 )
 
 # from ctlearn_manager.utils.index_tables import IndexTables
@@ -157,12 +159,18 @@ class CTLearnModelManager:
         self.stereo = self.model_parameters_table["stereo"][
             0
         ]  # True if self.min_telescopes >= 2 else False
+        self.framework = (
+            decode_str(self.model_parameters_table["framework"][0])
+            if "framework" in self.model_parameters_table.colnames
+            else "keras"
+        )
+        reco = decode_str(self.model_parameters_table["reco"][0])
         training_table_gamma = read_table_hdf5(
             f"{self.project_directories.model_index_file}",
             path=IndexTables(self, ParticleType.GAMMA_DIFFUSE).TRAINING.table_path,
         )
 
-        if self.model_parameters_table["reco"][0] == "type":
+        if reco == "type":
             training_table_proton = read_table_hdf5(
                 f"{self.project_directories.model_index_file}",
                 path=IndexTables(self, ParticleType.PROTON).TRAINING.table_path,
@@ -177,7 +185,7 @@ class CTLearnModelManager:
         if self.stereo and len(self.telescope_ids) < 2:
             raise ValueError("For stereo mode, at least 2 telescopes are required")
 
-        if self.model_parameters_table["reco"][0] == "cameradirection" and self.stereo:
+        if reco == "cameradirection" and self.stereo:
             raise ValueError(
                 "For reco cameradirection, stereo mode is not supported, use skydirection instead."
             )
@@ -285,6 +293,7 @@ class CTLearnModelManager:
             stereo = model_parameters.get(
                 "stereo", True if min_telescopes >= 2 else False
             )
+            framework = model_parameters.get("framework", "keras").lower()
 
             assert len(telescope_names) == len(telescope_ids), (
                 "Telescope names and IDs must have the same length"
@@ -298,6 +307,9 @@ class CTLearnModelManager:
             assert np.ndim(channels) == 1, "channels must be a 1-dimensional array"
             assert reco in ["type", "energy", "cameradirection", "skydirection"], (
                 "reco must be one of ['type', 'energy', 'cameradirection', 'skydirection']"
+            )
+            assert framework in ["keras", "pytorch"], (
+                "framework must be 'keras' or 'pytorch'"
             )
             assert type(max_training_epochs) is int, (
                 "max_training_epochs must be an integer"
@@ -316,6 +328,7 @@ class CTLearnModelManager:
                     max_training_epochs,
                     min_telescopes,
                     stereo,
+                    framework,
                 ]
             )
             write_table_hdf5(
@@ -324,6 +337,7 @@ class CTLearnModelManager:
                 path=paramaters_index_table.table_path,
                 append=True,
                 overwrite=True,
+                serialize_meta=True,
             )
 
             training_samples = model_parameters.get("training_samples", [])
@@ -372,62 +386,46 @@ class CTLearnModelManager:
         force_dl1_lookup=False,
         config_file=None,
         batch_size=64,
+        framework: str | None = None,
+        use_cwl: bool = True,
+        transfer_learning_model_path=None,
     ):
-        """
-        Launch the training process for the model.
-
-        Parameters
-        ----------
-        n_epochs : int
-            Number of epochs to train the model. If set to 0, training will not proceed.
-        save_best_validation_only : bool, optional
-            Whether to save only the best validation model during training. Overrides the default behavior.
-        transfer_learning_model_cpk : str, optional
-            Path to a checkpoint file for transfer learning. If provided, the model will be initialized from this checkpoint.
-        trainable_backbone : bool, default=True
-            Whether the backbone of the model should be trainable.
-        force_dl1_lookup : bool, default=False
-            Whether to force a lookup for DL1 data.
-        config_file : str, optional
-            Path to a configuration file. If not provided, a new configuration file will be generated.
-        batch_size : int, default=64
-            Batch size to use during training.
-
-        Returns
-        -------
-        None
-            This method does not return any value. It either launches the training process or exits early if conditions are not met.
-
-        Notes
-        -----
-        - If the model has already been trained for the maximum number of epochs, training will not proceed.
-        - Automatically handles model versioning and directory creation for saving models.
-        - Generates a configuration file if none is provided.
-        - Supports both local and cluster-based training execution.
-        """
-        import glob
+        """Launch model training via CTLearn CWL workflow or direct CLI."""
         import json
         import os
+        import shutil
 
-        import numpy as np
         from astropy.io.misc.hdf5 import read_table_hdf5
+
+        fw = (framework or self.framework).lower()
+        if fw not in ("keras", "pytorch"):
+            raise ValueError(f"Unsupported framework '{fw}'. Expected 'keras' or 'pytorch'.")
+        tl_model = transfer_learning_model_path or transfer_learning_model_cpk
 
         self.cluster_configuration.info()
         if n_epochs == 0:
             print("🛑 Number of epochs set to 0. Will not train the model.")
             return
+
+        base_model_dir = decode_str(self.model_parameters_table["model_dir"][0])
+        os.makedirs(base_model_dir, exist_ok=True)
+        models_dir = list_versioned_dirs(base_model_dir, self.model_nickname)
+        model_version = int(models_dir[-1].name.rsplit("_v", 1)[-1]) if models_dir else 0
+        if models_dir:
+            last_dir = models_dir[-1]
+            size = sum(f.stat().st_size for f in last_dir.rglob("*") if f.is_file())
+            if resolve_model_path(last_dir, fw).exists() or size > 1e6:
+                model_version += 1
+            else:
+                shutil.rmtree(last_dir, ignore_errors=True)
+
         n_epoch_trained = self.get_n_epoch_trained()
-        max_training_epochs = self.model_parameters_table["max_training_epochs"][0]
-        base_model_dir = self.model_parameters_table["model_dir"][0]
+        max_training_epochs = int(self.model_parameters_table["max_training_epochs"][0])
         if n_epochs > max_training_epochs - n_epoch_trained:
-            print(
-                f"⚠️ Number of epochs increased from {max_training_epochs} to {n_epochs}"
-            )
-            self.update_model_manager_parameters_in_index(
-                {"max_training_epochs": n_epochs}
-            )
-            max_training_epochs = n_epochs
-            n_epochs = max_training_epochs - n_epoch_trained
+            new_max = int(n_epoch_trained + n_epochs)
+            print(f"⚠️ Number of epochs increased from {max_training_epochs} to {new_max}")
+            self.update_model_manager_parameters_in_index({"max_training_epochs": new_max})
+            max_training_epochs = new_max
         if n_epoch_trained >= max_training_epochs:
             print(
                 f"🛑 Model already trained for {n_epoch_trained} epochs. Will not train further."
@@ -435,10 +433,10 @@ class CTLearnModelManager:
             self.plot_loss()
             return
 
-        trained_string = "―" * (n_epoch_trained - 1)
-        trained_spaces = " " * (n_epoch_trained - 1)
-        remaining_string = "·" * (max_training_epochs - n_epoch_trained)
-        to_train_string = "―" * (n_epochs - len(str(n_epoch_trained)))
+        trained_string = "―" * max(0, n_epoch_trained - 1)
+        trained_spaces = " " * max(0, n_epoch_trained - 1)
+        remaining_string = "·" * max(0, max_training_epochs - n_epoch_trained)
+        to_train_string = "―" * max(0, n_epochs - len(str(n_epoch_trained)))
         print(
             f"{trained_string}o{remaining_string} | {n_epoch_trained}/{max_training_epochs} epochs"
         )
@@ -446,128 +444,141 @@ class CTLearnModelManager:
             f"{trained_spaces}{n_epoch_trained}{to_train_string}> 🚀 Training for {n_epochs} epochs"
         )
 
-        models_dir = np.sort(glob.glob(f"{base_model_dir}/{self.model_nickname}_v*"))
-        load_model = False
-        if len(models_dir) > 0:
-            last_model_dir = Path(models_dir[-1])
-            size = sum(
-                f.stat().st_size for f in last_model_dir.glob("**/*") if f.is_file()
+        model_to_load = (
+            str(resolve_model_path(Path(base_model_dir) / f"{self.model_nickname}_v{model_version - 1}", fw))
+            if model_version > 0
+            else None
+        )
+        model_version_name = f"{self.model_nickname}_v{model_version}"
+        model_dir = f"{base_model_dir}/{model_version_name}"
+        shutil.rmtree(model_dir, ignore_errors=True)
+        print(
+            (
+                "➡️ Model already exists: will continue training and create "
+                if model_to_load
+                else "🆕 Model does not exist: will create "
             )
-            model_version = int(models_dir[-1].split("_v")[-1])
-            if size > 1e6:
-                model_version += 1
-                model_dir = f"{base_model_dir}/{self.model_nickname}_v{model_version}/"
-                print(
-                    f"➡️ Model already exists: will continue training and create {model_dir}"
-                )
-                _save_best_validation_only = True
-                model_to_load = f"{base_model_dir}/{self.model_nickname}_v{model_version - 1}/ctlearn_model.cpk"
-                load_model = True
-                # os.system(f"mkdir -p {model_dir}")
-            else:
-                model_dir = f"{base_model_dir}/{self.model_nickname}_v{model_version}/"
-                if model_version > 0:
-                    model_to_load = f"{base_model_dir}/{self.model_nickname}_v{model_version - 1}/ctlearn_model.cpk"
-                    load_model = True
-                    print(
-                        f"➡️ Model already exists: will continue training and create {model_dir}"
-                    )
-                    _save_best_validation_only = True
-                else:
-                    print(f"🆕 Model does not exist: will create {model_dir}")
-                    _save_best_validation_only = True
-        else:
-            model_version = 0
-            model_dir = f"{base_model_dir}/{self.model_nickname}_v{model_version}/"
-            print(f"🆕 Model does not exist: will create {model_dir}")
-            os.system(f"mkdir -p {base_model_dir}")
-            _save_best_validation_only = True
+            + model_dir
+        )
 
-        if save_best_validation_only is not None:
-            _save_best_validation_only = save_best_validation_only
-
-        if load_model:
-            load_model_string = f"--TrainCTLearnModel.model_type=LoadedModel --LoadedModel.load_model_from={model_to_load} "
-        else:
-            load_model_string = (
-                ""
-                if transfer_learning_model_cpk is None
-                else f"--TrainCTLearnModel.model_type=LoadedModel --LoadedModel.load_model_from={transfer_learning_model_cpk} "
-            )
+        reco_task = decode_str(self.model_parameters_table["reco"][0])
         training_gamma_table = read_table_hdf5(
-            self.project_directories.model_index_file, path=IndexTables(self, ParticleType.GAMMA_DIFFUSE).TRAINING.table_path
+            self.project_directories.model_index_file,
+            path=IndexTables(self, ParticleType.GAMMA_DIFFUSE).TRAINING.table_path,
         )
-        signal_patterns = ""
-        for pattern in training_gamma_table["training_gamma_diffuse_patterns"]:
-            signal_patterns += f'--pattern-signal "{pattern}" '
-        background_patterns = ""
-        if self.model_parameters_table["reco"][0] == "type":
+        signal_dirs = {
+            str(Path(decode_str(d)).expanduser().resolve())
+            for d in training_gamma_table["training_gamma_diffuse_dir"]
+        }
+        if len(signal_dirs) != 1:
+            raise ValueError(
+                f"Expected exactly 1 signal directory for training, got {len(signal_dirs)}: {sorted(signal_dirs)}"
+            )
+        signal_dir = next(iter(signal_dirs))
+        signal_patterns = [
+            decode_str(p) for p in training_gamma_table["training_gamma_diffuse_patterns"]
+        ]
+
+        bg_dir, bg_patterns = None, []
+        if reco_task == "type":
             training_proton_table = read_table_hdf5(
-                self.project_directories.model_index_file, path=IndexTables(self, ParticleType.PROTON).TRAINING.table_path
+                self.project_directories.model_index_file,
+                path=IndexTables(self, ParticleType.PROTON).TRAINING.table_path,
             )
-            for pattern in training_proton_table["training_proton_patterns"]:
-                background_patterns += f'--pattern-background "{pattern}" '
-        background_string = (
-            f"--background {training_proton_table['training_proton_dir'][0]} "
-            if self.model_parameters_table["reco"][0] == "type"
-            else ""
-        )
-        channels = ast.literal_eval(self.model_parameters_table["channels"][0])
-        stereo_mode = "stereo" if self.stereo else "mono"
-        stack_telescope_images = True if self.stereo else False
-        allowed_tels = ast.literal_eval(self.model_parameters_table["telescope_ids"][0])
+            bg_dirs = {
+                str(Path(decode_str(d)).expanduser().resolve())
+                for d in training_proton_table["training_proton_dir"]
+            }
+            if len(bg_dirs) != 1:
+                raise ValueError(
+                    f"Expected exactly 1 background directory for training, got {len(bg_dirs)}: {sorted(bg_dirs)}"
+                )
+            bg_dir = next(iter(bg_dirs))
+            bg_patterns = [decode_str(p) for p in training_proton_table["training_proton_patterns"]]
 
-        if config_file is None:
-            config = {}
-            config["TrainCTLearnModel"] = {}
-            config["TrainCTLearnModel"]["save_best_validation_only"] = (
-                _save_best_validation_only
+        if use_cwl and (len(signal_patterns) > 1 or len(bg_patterns) > 1):
+            raise ValueError(
+                "train_ctlearn_models.cwl accepts one glob pattern per class due to CWL array binding; "
+                "combine patterns into one glob or pass use_cwl=False."
             )
-            config["TrainCTLearnModel"]["n_epochs"] = int(n_epochs)
-            config["TrainCTLearnModel"]["stack_telescope_images"] = (
-                stack_telescope_images
+
+        base_config = {
+            "TrainCTLearnModel": {
+                "save_best_validation_only": True if save_best_validation_only is None else save_best_validation_only,
+                "n_epochs": int(n_epochs),
+                "batch_size": int(batch_size),
+                "stack_telescope_images": bool(self.stereo),
+                "reco_tasks": [reco_task],
+            },
+            "DLImageReader": {
+                "allowed_tels": ast.literal_eval(decode_str(self.model_parameters_table["telescope_ids"][0])),
+                "min_telescopes": int(self.min_telescopes),
+                "force_dl1_lookup": force_dl1_lookup,
+                "mode": "stereo" if self.stereo else "mono",
+                "channels": ast.literal_eval(decode_str(self.model_parameters_table["channels"][0])),
+            },
+            "LoadedModel": {"trainable_backbone": trainable_backbone},
+        }
+        ckpt_path = model_to_load or tl_model
+        if ckpt_path is not None:
+            base_config["TrainCTLearnModel"]["model_type"] = "LoadedModel"
+            base_config["LoadedModel"]["load_model_from"] = str(
+                Path(ckpt_path).expanduser().resolve()
             )
-            config["TrainCTLearnModel"]["reco_tasks"] = [
-                self.model_parameters_table["reco"][0]
-            ]
-            config["TrainCTLearnModel"]["output_dir"] = model_dir
 
-            config["TrainCTLearnModel"]["DLImageReader"] = {}
-            config["TrainCTLearnModel"]["DLImageReader"]["allowed_tels"] = allowed_tels
-            config["TrainCTLearnModel"]["DLImageReader"]["min_telescopes"] = int(
-                self.min_telescopes
+        config, extra_configs = merge_user_config(base_config, config_file)
+        if use_cwl and extra_configs:
+            raise ValueError(
+                "train_ctlearn_models.cwl supports only JSON/YAML config overrides (merged automatically) or a single config_file."
             )
-            config["TrainCTLearnModel"]["DLImageReader"]["force_dl1_lookup"] = (
-                force_dl1_lookup
+        mgr_config_file = f"{base_model_dir}/train_config_{model_version_name}.json"
+        with open(mgr_config_file, "w") as file:
+            json.dump(config, file, indent=2)
+        print(f"Configuration saved to {mgr_config_file}")
+        config_files = [mgr_config_file, *extra_configs]
+
+        if use_cwl:
+            cwl_inputs = {
+                "framework": fw,
+                "signal_input": cwl_obj(signal_dir, "Directory"),
+                "pattern_signal": signal_patterns,
+                "config_files": [cwl_obj(cf) for cf in config_files],
+                "reconstruction_task": reco_task,
+                "output_directory": model_version_name,
+                "provenance_log_filename": f"{model_version_name}.provenance.log",
+            }
+            if bg_dir is not None:
+                cwl_inputs["background_input"] = cwl_obj(bg_dir, "Directory")
+                cwl_inputs["pattern_background"] = bg_patterns
+            cmd = build_cwl_command(
+                "train_ctlearn_models.cwl",
+                cwl_inputs,
+                f"{base_model_dir}/train_cwl_inputs_{model_version_name}.yml",
+                base_model_dir,
             )
-            config["TrainCTLearnModel"]["DLImageReader"]["mode"] = stereo_mode
-            config["TrainCTLearnModel"]["DLImageReader"]["channels"] = channels
-
-            config["LoadedModel"] = {}
-            config["LoadedModel"]["trainable_backbone"] = trainable_backbone
-
-            config_file = f"{base_model_dir}/train_config{self.model_nickname}_v{model_version}.json"
-            with open(config_file, "w") as file:
-                json.dump(config, file)
-            print(f"Configuration saved to {config_file}")
-
-        cmd = f"ctlearn-train-model {load_model_string} \
---TrainCTLearnModel.batch_size={batch_size} \
---signal {training_gamma_table['training_gamma_diffuse_dir'][0]} {signal_patterns}\
-{background_string} {background_patterns}\
---output {model_dir} \
---config {config_file} \
---overwrite \
---verbose"
-
-        if self.cluster_configuration.use_cluster:
-            sbatch_file = self.cluster_configuration.write_sbatch_script(
-                f"train_{self.model_nickname}_v{model_version}", cmd, base_model_dir
-            )
-            os.system(f"sbatch {sbatch_file}")
         else:
-            print(cmd)
-            os.system(cmd)
+            cmd = [
+                f"ctlearn-train-{fw}-model",
+                "--signal",
+                signal_dir,
+                *[arg for p in signal_patterns for arg in ("--pattern-signal", p)],
+                *(["--background", bg_dir] if bg_dir is not None else []),
+                *[arg for p in bg_patterns for arg in ("--pattern-background", p)],
+                "--reco",
+                reco_task,
+                "--output",
+                model_dir,
+                "--provenance-log",
+                f"{base_model_dir}/{model_version_name}.provenance.log",
+                *[arg for cf in config_files for arg in ("--config", str(cf))],
+            ]
+
+        run_command(
+            cmd,
+            cluster_configuration=self.cluster_configuration,
+            job_name=f"train_{model_version_name}",
+            log_dir=base_model_dir,
+        )
 
     def get_n_epoch_trained(self):
         """
@@ -586,14 +597,16 @@ class CTLearnModelManager:
 
         import pandas as pd
 
+        base_dir = decode_str(self.model_parameters_table["model_dir"][0])
         training_logs = np.sort(
-            glob.glob(
-                f"{self.model_parameters_table['model_dir'][0]}/{self.model_nickname}*/training_log.csv"
-            )
+            glob.glob(f"{base_dir}/{self.model_nickname}*/training_log.csv")
         )
         n_epochs = 0
         for training_log in training_logs:
-            df = pd.read_csv(training_log)
+            try:
+                df = pd.read_csv(training_log)
+            except pd.errors.EmptyDataError:
+                continue
             n_epochs += len(df)
         return n_epochs
 
@@ -625,15 +638,19 @@ class CTLearnModelManager:
         import matplotlib.pyplot as plt
         import pandas as pd
 
+        base_dir = decode_str(self.model_parameters_table["model_dir"][0])
         training_logs = np.sort(
-            glob.glob(
-                f"{self.model_parameters_table['model_dir'][0]}/{self.model_nickname}*/training_log.csv"
-            )
+            glob.glob(f"{base_dir}/{self.model_nickname}*/training_log.csv")
         )
         losses_train = []
         losses_val = []
         for training_log in training_logs:
-            df = pd.read_csv(training_log)
+            try:
+                df = pd.read_csv(training_log)
+            except pd.errors.EmptyDataError:
+                continue
+            if "loss" not in df.columns or "val_loss" not in df.columns:
+                continue
             losses_train = np.concatenate((losses_train, df["loss"].to_numpy()))
             losses_val = np.concatenate((losses_val, df["val_loss"].to_numpy()))
         epochs = np.arange(1, len(losses_train) + 1)
@@ -704,6 +721,7 @@ class CTLearnModelManager:
             overwrite=True,
             serialize_meta=True,
         )
+        self.model_parameters_table = model_table
 
     def update_model_manager_testing_data(self, testing_data_sample: DataSample):
         """
@@ -828,7 +846,7 @@ class CTLearnModelManager:
             )
         )[0]
         if len(match) > 0:
-            training_table[f"training_{particle_type.value}_dirs"][match[0]] = (
+            training_table[f"training_{particle_type.value}_dir"][match[0]] = (
                 training_dir
             )
             training_table[f"training_{particle_type.value}_patterns"][
@@ -836,7 +854,16 @@ class CTLearnModelManager:
             ] = training_pattern
         else:
             training_table.add_row(
-                [training_dir, training_pattern, training_zenith_distance, training_azimuth]
+                [
+                    training_dir,
+                    training_pattern,
+                    training_zenith_distance,
+                    training_azimuth,
+                    min(training_data_sample.energy_range),
+                    max(training_data_sample.energy_range),
+                    min(training_data_sample.nsb_range),
+                    max(training_data_sample.nsb_range),
+                ]
             )
         write_table_hdf5(
             training_table,
@@ -1417,6 +1444,7 @@ class IndexTables:
                     "max_training_epochs",
                     "min_telescopes",
                     "stereo",
+                    "framework",
                 ],
                 dtype=[
                     "S256",
@@ -1429,6 +1457,7 @@ class IndexTables:
                     int,
                     int,
                     bool,
+                    "S16",
                 ],
             ),
             f"{self.model_manager.model_nickname}/parameters"

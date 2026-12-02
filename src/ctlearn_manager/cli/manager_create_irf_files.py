@@ -237,57 +237,9 @@ def compute_diff(arr):
 
 
 def load_DL2_data_MC(input_file, tel_id=1):
-    from astropy.table import hstack, join
-    from ctapipe.io import read_table
+    from ctlearn_manager.io.io import load_DL2_data_MC as _load_dl2_mc
 
-    subarray_string = "telescope"
-    tel_id_string = "" if tel_id == None else f"tel_{tel_id:03d}"
-    pointing = read_table(
-        input_file, f"dl1/monitoring/{subarray_string}/pointing/{tel_id_string}"
-    )
-    key_tel = "" if tel_id == None else "tel_"
-
-    dl2_tables = []
-
-
-    dl2_classification = read_table(
-        input_file,
-        f"dl2/event/{subarray_string}/classification/CTLearn/{tel_id_string}",
-    )
-    dl2_classification = hstack([dl2_classification, pointing])
-    dl2_classification = dl2_classification[
-        ~np.isnan(dl2_classification[f"CTLearn_{key_tel}prediction"])
-    ]
-    dl2_tables.append(dl2_classification)
-
-
-
-    dl2_energy = read_table(
-        input_file, f"dl2/event/{subarray_string}/energy/CTLearn/{tel_id_string}"
-    )
-    if len(dl2_tables) == 0:
-        dl2_energy = hstack([dl2_energy, pointing])
-    dl2_energy = dl2_energy[~np.isnan(dl2_energy[f"CTLearn_{key_tel}energy"])]
-    dl2_tables.append(dl2_energy)
-
-
-
-    dl2_geometry = read_table(
-        input_file, f"dl2/event/{subarray_string}/geometry/CTLearn/{tel_id_string}"
-    )
-    if len(dl2_tables) == 0:
-        dl2_geometry = hstack([dl2_geometry, pointing])
-    dl2_geometry = dl2_geometry[~np.isnan(dl2_geometry[f"CTLearn_{key_tel}alt"])]
-    dl2_tables.append(dl2_geometry)
-
-    if len(dl2_tables) > 0:
-        dl2 = dl2_tables[0]
-        for table in dl2_tables[1:]:
-            dl2 = join(dl2, table, keys=["obs_id", "event_id"])
-    else:
-        raise ValueError("No DL2 tables found")
-
-    return dl2
+    return _load_dl2_mc(input_file, tel_id=tel_id)
 
 def load_true_shower_parameters(input_file):
     from ctapipe.io import read_table
@@ -314,6 +266,10 @@ def read_mc_dl2_to_QTable(filename):
 
     # mapping
     name_mapping = {
+        "CTLearnRegressor_tel_energy": "reco_energy",
+        "CTLearnCameraReconstructor_tel_alt": "reco_alt",
+        "CTLearnCameraReconstructor_tel_az": "reco_az",
+        "CTLearnClassifier_tel_prediction": "gh_score",
         "CTLearn_tel_energy": "reco_energy",
         "CTLearn_tel_alt": "reco_alt",
         "CTLearn_tel_az": "reco_az",

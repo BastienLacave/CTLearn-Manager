@@ -13,19 +13,25 @@ from .utils.utils import (
     ClusterConfiguration,
     Cuts,
     CutType,
+    DEFAULT_CTLEARN_PREFIXES,
     DefaultCuts,
     ParticleType,
     angular_distance,
+    build_cwl_command,
+    cwl_obj,
+    decode_str,
+    list_versioned_dirs,
+    merge_user_config,
     plot_pointing_on_ax,
-    set_mpl_style,
     ExportCurves,
     CurveType,
     CTLMDirectories,
     IRFType,
-    CutType,
     get_irf_type_from_config,
     get_color,
     convert_irf_format,
+    resolve_model_path,
+    run_command,
 )
 
 __all__ = [
@@ -121,8 +127,8 @@ class CTLearnTriModelManager:
         reco_field_suffix : str
             The suffix for the reconstruction field, determined by the stereo value.
         """
-        self.project_directories:CTLMDirectories  = project_directories
-        if direction_model.model_parameters_table["reco"][0] in [
+        self.project_directories: CTLMDirectories = project_directories
+        if decode_str(direction_model.model_parameters_table["reco"][0]) in [
             "direction",
             "cameradirection",
             "skydirection",
@@ -131,17 +137,16 @@ class CTLearnTriModelManager:
             self.direction_model.cluster_configuration = cluster_configuration
         else:
             raise ValueError("direction_model must be a direction model")
-        if energy_model.model_parameters_table["reco"][0] == "energy":
+        if decode_str(energy_model.model_parameters_table["reco"][0]) == "energy":
             self.energy_model = energy_model
             self.energy_model.cluster_configuration = cluster_configuration
         else:
             raise ValueError("energy_model must be an energy model")
-        if type_model.model_parameters_table["reco"][0] == "type":
+        if decode_str(type_model.model_parameters_table["reco"][0]) == "type":
             self.type_model = type_model
             self.type_model.cluster_configuration = cluster_configuration
         else:
             raise ValueError("type_model must be a type model")
-        import ast
 
         direction_channels = ast.literal_eval(
             self.direction_model.model_parameters_table["channels"][0]
@@ -182,6 +187,13 @@ class CTLearnTriModelManager:
             raise ValueError("All models must have the same min_telescopes")
         else:
             self.min_telescopes = self.direction_model.min_telescopes
+        if not (
+            self.direction_model.framework
+            == self.energy_model.framework
+            == self.type_model.framework
+        ):
+            raise ValueError("All models must use the same framework")
+        self.framework = self.direction_model.framework
         self.telescope_ids = self.direction_model.telescope_ids
         self.telescope_names = self.direction_model.telescope_names
         self.cluster_configuration = cluster_configuration
@@ -199,63 +211,22 @@ class CTLearnTriModelManager:
         # set_mpl_style()
 
     def set_keys(self):
-        """
-        Set the keys for various data fields used in the model.
-
-        This method initializes attributes for accessing specific data fields
-        such as reconstructed and true values for energy, altitude, azimuth,
-        intensity, and time. The keys are determined based on the configuration
-        of the model (e.g., whether stereo mode is enabled).
-
-        Attributes
-        ----------
-        gammaness_key : str
-            Key for the predicted gammaness value.
-        reco_energy_key : str
-            Key for the reconstructed energy value.
-        intensity_key : str
-            Key for the Hillas intensity value.
-        reco_alt_key : str
-            Key for the reconstructed altitude value.
-        reco_az_key : str
-            Key for the reconstructed azimuth value.
-        true_alt_key : str
-            Key for the true altitude value.
-        true_az_key : str
-            Key for the true azimuth value.
-        true_energy_key : str
-            Key for the true energy value.
-        pointing_alt_key : str
-            Key for the pointing altitude value, determined by stereo mode.
-        pointing_az_key : str
-            Key for the pointing azimuth value, determined by stereo mode.
-        time_key : str
-            Key for the time value.
-        """
-        self.gammaness_key = (
-            f"{self.reco_field_suffix}_prediction"  # if self.CTLearn else "gammaness"
-        )
-        self.reco_energy_key = (
-            f"{self.reco_field_suffix}_energy"  # if self.CTLearn else "reco_energy"
-        )
-        self.intensity_key = "hillas_intensity"  # if self.CTLearn else "intensity"
-        self.reco_alt_key = (
-            f"{self.reco_field_suffix}_alt"  # if self.CTLearn else "reco_alt"
-        )
-        self.reco_az_key = (
-            f"{self.reco_field_suffix}_az"  # if self.CTLearn else "reco_az"
-        )
-        self.true_alt_key = "true_alt"  # if self.CTLearn else "alt"
-        self.true_az_key = "true_az"  # if self.CTLearn else "az"
-        self.true_energy_key = "true_energy"  # if self.CTLearn else "energy"
-        # self.true_type_key = "true_type" #if self.CTLearn else "type"
-        self.pointing_alt_key = (
-            "array_altitude" if self.stereo else "altitude"
-        )  # if self.CTLearn else "alt_tel"
-        self.pointing_az_key = (
-            "array_azimuth" if self.stereo else "azimuth"
-        )  # if self.CTLearn else "az_tel"
-        self.time_key = "time"  # if self.CTLearn else "dragon_time"
+        """Set data field keys for CTLearn >=0.12 predictions."""
+        tel_sfx = "" if self.stereo else "_tel"
+        dir_prefix = DEFAULT_CTLEARN_PREFIXES[
+            "skydirection" if self.stereo else "cameradirection"
+        ]
+        self.gammaness_key = f"{DEFAULT_CTLEARN_PREFIXES['type']}{tel_sfx}_prediction"
+        self.reco_energy_key = f"{DEFAULT_CTLEARN_PREFIXES['energy']}{tel_sfx}_energy"
+        self.intensity_key = "hillas_intensity"
+        self.reco_alt_key = f"{dir_prefix}{tel_sfx}_alt"
+        self.reco_az_key = f"{dir_prefix}{tel_sfx}_az"
+        self.true_alt_key = "true_alt"
+        self.true_az_key = "true_az"
+        self.true_energy_key = "true_energy"
+        self.pointing_alt_key = "array_altitude" if self.stereo else "altitude"
+        self.pointing_az_key = "array_azimuth" if self.stereo else "azimuth"
+        self.time_key = "time"
 
     def set_testing_data(self, testing_samples: list[DataSample]):
         """
@@ -277,30 +248,6 @@ class CTLearnTriModelManager:
             for data_sample in testing_samples:
                 model.update_model_manager_testing_data(data_sample)
         self.get_available_testing_directions()
-
-    # def set_DL2_MC_file(
-    #     self, testing_MC_DL2_file: str, testing_MC_DL2_data_sample: DataSample
-    # ):
-    #     """
-    #     Set the DL2 Monte Carlo (MC) file for testing and update associated models.
-
-    #     Parameters
-    #     ----------
-    #     testing_MC_DL2_file : str
-    #         Path to the DL2 MC file to be used for testing.
-    #     testing_MC_DL2_data_sample : DataSample
-    #         Data sample object containing the testing data.
-
-    #     Notes
-    #     -----
-    #     This method updates the DL2 MC file and data sample for all associated models,
-    #     including the direction, energy, and type models.
-    #     """
-    #     for model in [self.direction_model, self.energy_model, self.type_model]:
-    #         model.update_model_manager_DL2_MC_file(
-    #             testing_MC_DL2_file=testing_MC_DL2_file,
-    #             testing_MC_DL2_data_sample=testing_MC_DL2_data_sample,
-    #         )
 
     def delete_table_from_index(self, path: str):
         """
@@ -475,69 +422,174 @@ class CTLearnTriModelManager:
                     )
         return coords
 
+    def _get_latest_model_paths(self) -> dict[str, Path]:
+        """Resolve latest trained model file paths for type, energy, and direction."""
+        dir_key = "skydirection" if self.stereo else "cameradirection"
+        models = {}
+        for key, model in (
+            ("type", self.type_model),
+            ("energy", self.energy_model),
+            (dir_key, self.direction_model),
+        ):
+            base_dir = decode_str(model.model_parameters_table["model_dir"][0])
+            dirs = list_versioned_dirs(base_dir, model.model_nickname)
+            if not dirs:
+                raise FileNotFoundError(
+                    f"No trained model directory found matching {base_dir}/{model.model_nickname}_v*"
+                )
+            models[key] = resolve_model_path(dirs[-1], self.framework)
+        return models
+
+    def _predict_file(
+        self,
+        input_file,
+        output_file,
+        config_dir,
+        batch_size: int = 64,
+        dl2_subarray: bool = True,
+        dl1_features: bool = False,
+        force_dl1_lookup: bool = False,
+        overwrite: bool = False,
+        extra_config: str | None = None,
+        use_cwl: bool = True,
+        processing_config: str | None = None,
+        waveform_flag: bool = False,
+    ):
+        """Run CTLearn prediction on one input file via CWL workflow or CLI."""
+        import json
+
+        out_path = Path(output_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            if not overwrite:
+                print(
+                    f"Output file {output_file} already exists, skipping, set overwrite=True to overwrite"
+                )
+                return
+            out_path.unlink()
+
+        use_dl0 = processing_config is not None or str(input_file).endswith(
+            (".simtel.zst", ".simtel.gz", ".fits.fz")
+        )
+        if use_dl0 and not use_cwl:
+            raise ValueError(
+                "Processing DL0/R1 inputs or passing processing_config requires use_cwl=True."
+            )
+
+        cfg_dir = Path(config_dir or self.project_directories.prediction_logs_directory)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        mode = "stereo" if self.stereo else "mono"
+        dir_key = "skydirection" if self.stereo else "cameradirection"
+        reader_type = "DLWaveformReader" if waveform_flag else "DLImageReader"
+        allowed_tels = ast.literal_eval(
+            decode_str(self.direction_model.model_parameters_table["telescope_ids"][0])
+        )
+        base_config = {
+            "PredictCTLearnModel": {
+                "batch_size": int(batch_size),
+                "dl2_subarray": bool(dl2_subarray),
+                "dl1_features": bool(dl1_features),
+                "stack_telescope_images": bool(self.stereo),
+                "dl1dh_reader_type": reader_type,
+            },
+            reader_type: {
+                "allowed_tels": allowed_tels,
+                "min_telescopes": int(self.min_telescopes),
+                "mode": mode,
+                "channels": list(self.channels),
+                "force_dl1_lookup": force_dl1_lookup,
+            },
+        }
+        config, extra_configs = merge_user_config(base_config, extra_config)
+        if use_cwl and extra_configs:
+            raise ValueError(
+                "CWL prediction accepts only JSON/YAML config overrides (merged automatically) or no extra_config."
+            )
+        pred_config_file = str(cfg_dir / f"pred_config_{out_path.stem}.json")
+        with open(pred_config_file, "w") as file:
+            json.dump(config, file, indent=2)
+        config_files = [pred_config_file, *extra_configs]
+        models = self._get_latest_model_paths()
+
+        if use_cwl:
+            common = {
+                "mode": mode,
+                "type_model": cwl_obj(models["type"]),
+                "energy_model": cwl_obj(models["energy"]),
+                f"{dir_key}_model": cwl_obj(models[dir_key]),
+            }
+            cfg_objs = [cwl_obj(cf) for cf in config_files]
+            if use_dl0:
+                dl1_base = out_path.name.removesuffix(".dl2.h5").removesuffix(".h5")
+                cwl_inputs = {
+                    "dl0": cwl_obj(input_file),
+                    "waveform_flag": bool(waveform_flag),
+                    **common,
+                    "prediction_config_files": cfg_objs,
+                    "dl1_filename": f"{dl1_base}.dl1.h5",
+                    "dl2_filename": out_path.name,
+                }
+                if processing_config is not None:
+                    cwl_inputs["processing_config"] = cwl_obj(processing_config)
+                wf_name = "workflow_dl0_to_dl2.cwl"
+            else:
+                cwl_inputs = {
+                    **common,
+                    "input_file": cwl_obj(input_file),
+                    "config_files": cfg_objs,
+                    "output_filename": out_path.name,
+                    "provenance_log_filename": f"{out_path.stem}.provenance.log",
+                }
+                wf_name = "predict_ctlearn_models.cwl"
+            cmd = build_cwl_command(
+                wf_name,
+                cwl_inputs,
+                cfg_dir / f"pred_cwl_inputs_{out_path.stem}.yml",
+                out_path.parent,
+            )
+        else:
+            cli = "ctlearn-predict-stereo-model" if self.stereo else "ctlearn-predict-mono-model"
+            cmd = [
+                cli,
+                "--input_url",
+                str(input_file),
+                "--type_model",
+                str(models["type"]),
+                "--energy_model",
+                str(models["energy"]),
+                f"--{dir_key}_model",
+                str(models[dir_key]),
+                "--output",
+                str(out_path),
+                "--provenance-log",
+                str(out_path.with_suffix(".provenance.log")),
+                *[arg for cf in config_files for arg in ("--config", str(cf))],
+            ]
+
+        run_command(
+            cmd,
+            cluster_configuration=self.cluster_configuration,
+            job_name=Path(input_file).stem,
+            log_dir=cfg_dir,
+        )
+
     @u.quantity_input(zenith=u.deg, azimuth=u.deg)
     def launch_testing(
         self,
         zenith: float,
         azimuth: float,
-        # output_dirs: list[str],
-        # config_dir: str | None = None,
         launch_particle_types: list[ParticleType] = [ParticleType.GAMMA_POINT],
         batch_size=64,
         dl2_subarray=True,
         force_dl1_lookup=False,
         overwrite=False,
         config=None,
+        use_cwl: bool = True,
+        processing_config: str | None = None,
     ):
         """
-        Launch the testing process for CTLearn models.
-
-        Parameters
-        ----------
-        zenith : float
-            Zenith angle for the testing data.
-        azimuth : float
-            Azimuth angle for the testing data.
-        output_dirs : list of str
-            List of output directories corresponding to each particle type.
-        config_dir : str or None, optional
-            Directory for configuration files. Defaults to None.
-        launch_particle_types : list of ParticleType, optional
-            List of particle types to launch testing for. Defaults to [ParticleType.GAMMA_POINT].
-        batch_size : int, optional
-            Batch size for prediction. Defaults to 64.
-        dl2_subarray : bool, optional
-            Whether to include DL2 subarray predictions. Defaults to True.
-        force_dl1_lookup : bool, optional
-            Whether to force DL1 lookup during prediction. Defaults to False.
-        overwrite : bool, optional
-            Whether to overwrite existing output files. Defaults to False.
-        config : dict or None, optional
-            Additional configuration parameters. Defaults to None.
-
-        Raises
-        ------
-        ValueError
-            If the number of output directories does not match the number of particle types.
-        ValueError
-            If the cluster configuration has more than one node.
-        ValueError
-            If the testing directories for the models do not match.
-        ValueError
-            If no matching directory is found for the given zenith and azimuth.
-        ValueError
-            If the testing directories are empty.
-
-        Notes
-        -----
-        This function handles the testing process for CTLearn models, including directory
-        validation, file matching, and command execution for both stereo and mono models.
-        It supports cluster-based execution using SLURM or local execution.
+        Launch CTLearn inference for registered MC testing datasets.
         """
-        # assert len(output_dirs) == len(launch_particle_types), (
-        #     "Output directories must match the number of launched particle types"
-        # )
-
         if self.cluster_configuration.nodes > 1:
             raise ValueError("CTLearn prediction tool can only be ran on a single GPU")
         self.cluster_configuration.info()
@@ -549,7 +601,9 @@ class CTLearnTriModelManager:
         testing_files = []
         output_files = []
         for particle_type in launch_particle_types:
-            output_dir = self.project_directories.get_dl2_mc_directory(particle_type, zenith, azimuth)
+            output_dir = self.project_directories.get_dl2_mc_directory(
+                particle_type, zenith, azimuth
+            )
             os.makedirs(output_dir, exist_ok=True)
             direction_testing_table = read_table_hdf5(
                 self.project_directories.model_index_file,
@@ -563,8 +617,8 @@ class CTLearnTriModelManager:
                 self.project_directories.model_index_file,
                 path=f"{self.type_model.model_nickname}/testing/{particle_type.value}",
             )
-            if (
-                not (
+            if not (
+                (
                     direction_testing_table[f"testing_{particle_type.value}_dirs"]
                     == energy_testing_table[f"testing_{particle_type.value}_dirs"]
                 ).all()
@@ -591,113 +645,41 @@ class CTLearnTriModelManager:
                 f"testing_{particle_type.value}_patterns"
             ]
 
-            matching_dirs = [
-                dirs[i]
+            matching = [
+                (dirs[i], patterns[i])
                 for i in range(len(dirs))
                 if zeniths[i] == zenith and azimuths[i] == azimuth
             ]
-            if not matching_dirs:
+            if not matching:
                 raise ValueError(
                     f"No matching {particle_type.value} directory found for zenith {zenith} and azimuth {azimuth}"
                 )
-            dir = matching_dirs[0]
-            pattern = [
-                patterns[i]
-                for i in range(len(patterns))
-                if zeniths[i] == zenith and azimuths[i] == azimuth
-            ][0]
-            data_sample = DataSample(
-                directory=dir,
-                zenith_distance=zenith,
-                azimuth=azimuth,
-                pattern=pattern,
-                particle_type=particle_type,
+            dir_path, pattern = (
+                x.decode("utf-8") if isinstance(x, bytes) else str(x)
+                for x in matching[0]
             )
-            _files = np.sort(glob.glob(f"{dir}/{pattern}"))
+            _files = sorted(glob.glob(f"{dir_path}/{pattern}"))
             _output_files = [
                 f"{output_dir}/{Path(file).stem.replace('dl1', 'dl2')}.h5"
                 for file in _files
             ]
             testing_files.extend(_files)
             output_files.extend(_output_files)
-            # for model in [self.direction_model, self.energy_model, self.type_model]:
-            #     for file in _output_files:
-            #         model.update_model_manager_DL2_MC_file(
-            #             testing_MC_DL2_file=file, testing_MC_DL2_data_sample=data_sample
-            #         )
-        channels_string = ""
-        for channel in self.channels:
-            channels_string += f"--DLImageReader.channels={channel} "
-        type_model_dir = np.sort(
-            glob.glob(
-                f"{self.type_model.model_parameters_table['model_dir'][0]}/{self.type_model.model_nickname}*"
-            )
-        )[-1]
-        energy_model_dir = np.sort(
-            glob.glob(
-                f"{self.energy_model.model_parameters_table['model_dir'][0]}/{self.energy_model.model_nickname}*"
-            )
-        )[-1]
-        direction_model_dir = np.sort(
-            glob.glob(
-                f"{self.direction_model.model_parameters_table['model_dir'][0]}/{self.direction_model.model_nickname}*"
-            )
-        )[-1]
-
-        dl2_subarray_string = (
-            " --dl2-subarray" if dl2_subarray else " --no-dl2-subarray"
-        )
-        force_dl1_lookup_string = (
-            "--DLImageReader.force_dl1_lookup=True" if force_dl1_lookup else ""
-        )
-        config_string = f"--config {config}" if config is not None else ""
-
-        allowed_tels = ast.literal_eval(
-            self.direction_model.model_parameters_table["telescope_ids"][0]
-        )
-        # config['TrainCTLearnModel']['DLImageReader']['allowed_tels'] = allowed_tels # TODO pass allowed tels in a config file
 
         for input_file, output_file in zip(testing_files, output_files):
-            if os.path.exists(output_file) and not overwrite:
-                print(
-                    f"Output file {output_file} already exists, skipping, set overwrite=True to overwrite"
-                )
-                continue
-            if os.path.exists(output_file) and overwrite:
-                os.system(f"rm {output_file}")
-            if self.stereo:
-                cmd = f"ctlearn-predict-stereo-model --input_url {input_file} \
---PredictCTLearnModel.batch_size={batch_size} \
---type_model={type_model_dir}/ctlearn_model.cpk \
---energy_model={energy_model_dir}/ctlearn_model.cpk \
---skydirection_model={direction_model_dir}/ctlearn_model.cpk \
---use-HDF5Merger \
---no-dl1-images --no-true-images --output {output_file} \
---DLImageReader.mode=stereo --PredictCTLearnModel.stack_telescope_images=True --DLImageReader.min_telescopes={self.min_telescopes} \
---PredictCTLearnModel.overwrite_tables=True -v {channels_string} {force_dl1_lookup_string} \
-{config_string}"# --overwrite={overwrite}"
-            else:
-                # cmd = f"ctlearn-predict-mono --input_url {input_file} --type_model={type_model_dir}/ctlearn_model.cpk --energy_model={energy_model_dir}/ctlearn_model.cpk --direction_model={direction_model_dir}/ctlearn_model.cpk --no-dl1-images --no-true-images --output {output_file} --overwrite -v {channels_string}"
-                cmd = f"ctlearn-predict-mono-model --input_url {input_file} \
---PredictCTLearnModel.batch_size={batch_size} \
---type_model={type_model_dir}/ctlearn_model.cpk \
---energy_model={energy_model_dir}/ctlearn_model.cpk \
---cameradirection_model={direction_model_dir}/ctlearn_model.cpk \
---no-dl1-images --no-true-images --output {output_file} \
---use-HDF5Merger{dl2_subarray_string} \
---PredictCTLearnModel.overwrite_tables=True -v {channels_string} {force_dl1_lookup_string} \
-{config_string}"# --overwrite={overwrite}"
-
-            if self.cluster_configuration.use_cluster:
-                # sbatch_file = write_sbatch_script(cluster_configuration.cluster, Path(input_file).stem, cmd, config_dir, env_name=cluster_configuration.python_env, account=cluster_configuration.account)
-                config_dir = self.project_directories.prediction_logs_directory
-                sbatch_file = self.cluster_configuration.write_sbatch_script(
-                    Path(input_file).stem, cmd, config_dir
-                )
-                os.system(f"sbatch {sbatch_file}")
-            else:
-                print(cmd)
-                os.system(cmd)
+            self._predict_file(
+                input_file=input_file,
+                output_file=output_file,
+                config_dir=self.project_directories.prediction_logs_directory,
+                batch_size=batch_size,
+                dl2_subarray=dl2_subarray,
+                dl1_features=False,
+                force_dl1_lookup=force_dl1_lookup,
+                overwrite=overwrite,
+                extra_config=config,
+                use_cwl=use_cwl,
+                processing_config=processing_config,
+            )
 
     def predict_lstchain_data(
         self,
@@ -710,133 +692,64 @@ class CTLearnTriModelManager:
         pointing_table="/dl1/event/telescope/parameters/LST_LSTCam",
         batch_size=64,
     ):
-        """
-        Predict DL2 data from DL1 input using CTLearn models for LST-1 data.
-
-        Parameters
-        ----------
-        input_file : str
-            Path to the input DL1 file.
-        output_file : str
-            Path to the output DL2 file.
-        run : int, optional
-            Run number to override observation ID. Default is None.
-        subrun : int, optional
-            Subrun number to override observation ID. Default is None.
-        config_dir : str, optional
-            Directory to save the configuration file. Default is None.
-        overwrite : bool, optional
-            Whether to overwrite the output file if it already exists. Default is False.
-        pointing_table : str, optional
-            Path to the pointing table in the input file. Default is
-            "/dl1/event/telescope/parameters/LST_LSTCam".
-        batch_size : int, optional
-            Batch size for prediction. Default is 64.
-
-        Raises
-        ------
-        ValueError
-            If the cluster configuration specifies more than one node, as the
-            CTLearn prediction tool can only run on a single GPU.
-
-        Notes
-        -----
-        - This method generates a configuration file for the CTLearn prediction tool
-          and executes the prediction command.
-        - If a cluster configuration is enabled, the prediction command is submitted
-          as a SLURM job using an SBATCH script.
-        - The method assumes the presence of pre-trained CTLearn models for event
-          type, energy, and direction predictions.
-        """
+        """Predict DL2 data from DL1 input using CTLearn models for LST-1 data."""
         if self.cluster_configuration.nodes > 1:
             raise ValueError("CTLearn prediction tool can only be ran on a single GPU")
+        if self.stereo:
+            raise ValueError("ctlearn-predict-LST1 only supports mono cameradirection models.")
 
-        import ast
-        import glob
         import json
-        import os
 
-        os.system(f"mkdir -p {output_file.rsplit('/', 1)[0]}")
-        channels_string = ""
-        for channel in self.channels:
-            channels_string += f"--DLImageReader.channels {channel} "
-        # print(f"{self.project_directories.type_model_directory}/{self.project_directories.tri_model_nickname}_type/{self.project_directories.tri_model_nickname}_type_v*")
-        # type_model_dir = np.sort(
-        #     glob.glob(
-        #         f"{self.project_directories.type_model_directory}/{self.type_model.model_nickname}_v*"
-        #     )
-        # )[-1]
-        # energy_model_dir = np.sort(
-        #     glob.glob(
-        #         f"{self.project_directories.energy_model_directory}/{self.energy_model.model_nickname}_v*"
-        #     )
-        # )[-1]
-        # direction_model_dir = np.sort(
-        #     glob.glob(
-        #         f"{self.project_directories.direction_model_directory}/{self.direction_model.model_nickname}_v*"
-        #     )
-        # )[-1]
-        type_model_dir = self.project_directories.latest_type_model_directory
-        energy_model_dir = self.project_directories.latest_energy_model_directory
-        direction_model_dir = self.project_directories.latest_direction_model_directory
-        allowed_tels = ast.literal_eval(
-            self.direction_model.model_parameters_table["telescope_ids"][0]
-        )
-        stereo_mode = "stereo" if self.stereo else "mono"
-        # stack_telescope_images = True if self.stereo else False
-        config = {}
-        config["LST1PredictionTool"] = {}
+        out_path = Path(output_file)
+        if out_path.exists() and not overwrite:
+            print(
+                f"Output file {output_file} already exists, skipping, set overwrite=True to overwrite"
+            )
+            return
 
-        # config['LST1PredictionTool']['allowed_tels'] = allowed_tels
-        # config['LST1PredictionTool']['min_telescopes'] = int(len(allowed_tels))
-        # config['LST1PredictionTool']['mode'] = stereo_mode
-        # config['LST1PredictionTool']['stack_telescope_images'] = stack_telescope_images # Mono only
-        config["LST1PredictionTool"]["channels"] = self.channels
-        # config['LST1PredictionTool']['dl1dh_reader_type'] = "DLImageReader"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        models = self._get_latest_model_paths()
+        config = {
+            "LST1PredictionTool": {
+                "channels": list(self.channels),
+                "dl2_telescope": True,
+                "output_path": str(output_file),
+                "log_file": str(out_path.with_suffix(".log")),
+                "overwrite": overwrite,
+            }
+        }
         if (run is not None) and (subrun is not None):
             config["LST1PredictionTool"]["override_obs_id"] = int(
                 f"{run:05d}{subrun:04d}"
             )
-        config["LST1PredictionTool"]["output_path"] = output_file
-        config["LST1PredictionTool"]["log_file"] = output_file.replace(".h5", ".log")
-        config["LST1PredictionTool"]["overwrite"] = overwrite
 
-        if config_dir is None:
-            config_dir = self.project_directories.prediction_logs_directory
-
-        config_file = f"{config_dir}/pred_config_{Path(input_file).stem}.json"
+        cfg_dir = Path(config_dir or self.project_directories.prediction_logs_directory)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        config_file = str(cfg_dir / f"pred_config_{Path(input_file).stem}.json")
         with open(config_file, "w") as file:
-            json.dump(config, file)
+            json.dump(config, file, indent=2)
         print(f"Configuration saved to {config_file}")
 
-        # avg_data_ze, avg_data_az = get_avg_pointing(input_file, pointing_table=pointing_table)
-        # for model in [self.direction_model, self.energy_model, self.type_model]:
-        #     model.update_model_manager_DL2_data_files(
-        #         [output_file],
-        #         [avg_data_ze],
-        #         [avg_data_az],
-        #     )
-
-        cmd = f"ctlearn-predict-LST1 --input_url {input_file} \
---type_model {type_model_dir}/ctlearn_model.cpk \
---energy_model {energy_model_dir}/ctlearn_model.cpk \
---cameradirection_model {direction_model_dir}/ctlearn_model.cpk \
---config '{config_file}' --LST1PredictionTool.batch_size={batch_size} \
--v"
-
-        if self.cluster_configuration.use_cluster:
-            sbatch_file = self.cluster_configuration.write_sbatch_script(
-                Path(input_file).stem, cmd, config_dir
-            )
-            import os
-
-            os.system(f"sbatch {sbatch_file}")
-
-        else:
-            print(cmd)
-            os.system(cmd)
-
-        print("")
+        cmd = [
+            "ctlearn-predict-LST1",
+            "--input_url",
+            str(input_file),
+            "--type_model",
+            str(models["type"]),
+            "--energy_model",
+            str(models["energy"]),
+            "--cameradirection_model",
+            str(models["cameradirection"]),
+            "--config",
+            config_file,
+            f"--LST1PredictionTool.batch_size={int(batch_size)}",
+        ]
+        run_command(
+            cmd,
+            cluster_configuration=self.cluster_configuration,
+            job_name=Path(input_file).stem,
+            log_dir=cfg_dir,
+        )
 
     def predict_data(
         self,
@@ -845,220 +758,111 @@ class CTLearnTriModelManager:
         config_dir=None,
         overwrite=False,
         pointing_table="dl0/monitoring/subarray/pointing",
+        batch_size=64,
+        use_cwl: bool = True,
+        processing_config: str | None = None,
+        extra_config: str | None = None,
     ):
-        """
-        Predict data using CTLearn models and save the results.
-
-        Parameters
-        ----------
-        input_file : str
-            Path to the input file containing the data to be processed.
-        output_file : str
-            Path to the output file where the prediction results will be saved.
-        config_dir : str, optional
-            Directory where the configuration file will be saved. Defaults to None.
-        overwrite : bool, optional
-            Whether to overwrite existing output files. Defaults to False.
-        pointing_table : str, optional
-            Path to the pointing table within the input file. Defaults to
-            "dl0/monitoring/subarray/pointing".
-
-        Raises
-        ------
-        ValueError
-            If the cluster configuration specifies more than one node, as CTLearn
-            prediction can only run on a single GPU.
-
-        Notes
-        -----
-        This method generates a configuration file for CTLearn, determines the
-        appropriate model directories, and constructs a command to run the
-        CTLearn prediction tool. If a cluster is configured, the command is
-        submitted as a job using SLURM; otherwise, it is executed locally.
-        """
+        """Predict DL2 data from an input DL0/DL1 file via CTLearn CWL workflow or CLI."""
         if self.cluster_configuration.nodes > 1:
             raise ValueError("CTLearn prediction tool can only be ran on a single GPU")
 
-        import ast
-        import glob
-        import json
-        import os
-
-        from .utils.utils import get_avg_pointing
-
-        os.system(f"mkdir -p {output_file.rsplit('/', 1)[0]}")
-        channels_string = ""
-        for channel in self.channels:
-            channels_string += f"--DLImageReader.channels {channel} "
-        type_model_dir = np.sort(
-            glob.glob(
-                f"{self.type_model.model_parameters_table['model_dir'][0]}/{self.type_model.model_nickname}_v*"
-            )
-        )[-1]
-        energy_model_dir = np.sort(
-            glob.glob(
-                f"{self.energy_model.model_parameters_table['model_dir'][0]}/{self.energy_model.model_nickname}_v*"
-            )
-        )[-1]
-        direction_model_dir = np.sort(
-            glob.glob(
-                f"{self.direction_model.model_parameters_table['model_dir'][0]}/{self.direction_model.model_nickname}_v*"
-            )
-        )[-1]
-        allowed_tels = ast.literal_eval(
-            self.direction_model.model_parameters_table["telescope_ids"][0]
+        self._predict_file(
+            input_file=input_file,
+            output_file=output_file,
+            config_dir=config_dir or self.project_directories.prediction_logs_directory,
+            batch_size=batch_size,
+            dl2_subarray=True,
+            dl1_features=True,
+            force_dl1_lookup=False,
+            overwrite=overwrite,
+            extra_config=extra_config,
+            use_cwl=use_cwl,
+            processing_config=processing_config,
         )
-        stereo_mode = "stereo" if self.stereo else "mono"
-        stack_telescope_images = True if self.stereo else False
-        config = {}
-        config["PredictCTLearnModel"] = {}
-        config["PredictCTLearnModel"]["DLImageReader"] = {}
 
-        config["PredictCTLearnModel"]["DLImageReader"]["allowed_tels"] = allowed_tels
-        config["PredictCTLearnModel"]["DLImageReader"]["min_telescopes"] = int(
-            len(allowed_tels)
-        )
-        config["PredictCTLearnModel"]["DLImageReader"]["mode"] = stereo_mode
-        config["PredictCTLearnModel"]["stack_telescope_images"] = stack_telescope_images
-        config["PredictCTLearnModel"]["DLImageReader"]["channels"] = self.channels
-        config["PredictCTLearnModel"]["dl1dh_reader_type"] = "DLImageReader"
-        config["PredictCTLearnModel"]["output_path"] = output_file
-        config["PredictCTLearnModel"]["log_file"] = output_file.replace(".h5", ".log")
-        config["PredictCTLearnModel"]["overwrite"] = overwrite
-
-        config_file = f"{config_dir}/pred_config_{Path(input_file).stem}.json"
-        with open(config_file, "w") as file:
-            json.dump(config, file)
-        print(f"Configuration saved to {config_file}")
-
-        avg_data_ze, avg_data_az = get_avg_pointing(
-            input_file, pointing_table=pointing_table
-        )
-        # for model in [self.direction_model, self.energy_model, self.type_model]:
-        #     model.update_model_manager_DL2_data_files(
-        #         [output_file],
-        #         [avg_data_ze],
-        #         [avg_data_az],
-        #     )
-
-        cmd = f"ctlearn-predict-model --input_url {input_file} \
---type_model {type_model_dir}/ctlearn_model.cpk \
---energy_model {energy_model_dir}/ctlearn_model.cpk \
---direction_model {direction_model_dir}/ctlearn_model.cpk \
---config '{config_file}' \
---no-dl1-images --no-true-images \
---dl1-features \
---PredictCTLearnModel.overwrite_tables True -v"
-
-        if self.cluster_configuration.use_cluster:
-            sbatch_file = self.cluster_configuration.write_sbatch_script(
-                Path(input_file).stem, cmd, config_dir
-            )
-            os.system(f"sbatch {sbatch_file}")
-        else:
-            print(cmd)
-            os.system(cmd)
-
-        print("")
-
-    # TODO add option to delete original files
     def merge_DL2_files(
         self,
         zenith: str,
         azimuth: str,
         particle_type: ParticleType,
         overwrite=False,
+        use_cwl: bool = True,
+        merge_strategy: str = "events-multiple-obs",
+        merge_config: str | None = None,
     ):
-        """
-        Merge DL2 files for a specific zenith, azimuth, and particle type.
-
-        This method retrieves DL2 Monte Carlo (MC) files for the specified
-        zenith, azimuth, and particle type. If multiple files are found,
-        they are merged into a single output file using the `ctapipe-merge`
-        command. The merged file is then registered with the direction,
-        energy, and type models. If only one file exists, no merging is
-        performed.
-
-        Parameters
-        ----------
-        zenith : str
-            The zenith angle of the observation.
-        azimuth : str
-            The azimuth angle of the observation.
-        output_file : str
-            The path to the output file where merged data will be saved.
-        particle_type : ParticleType
-            The type of particle (e.g., gamma, proton) for which DL2 files
-            are being merged.
-        overwrite : bool, optional
-            Whether to overwrite the output file if it already exists
-            (default is False).
-
-        Raises
-        ------
-        RuntimeError
-            If the merging process fails.
-
-        Notes
-        -----
-        - The `ctapipe-merge` command is used for merging files.
-        - Original files are not deleted after merging.
-        - If only one file exists for the given parameters, merging is skipped.
-        """
-        import os
+        """Merge DL2 files for a specific zenith, azimuth, and particle type."""
         import glob
+        import json
+        import os
+        import shutil
 
-        output_directory = self.project_directories.get_dl2_mc_merged_directory(particle_type, zenith, azimuth)
+        output_directory = self.project_directories.get_dl2_mc_merged_directory(
+            particle_type, zenith, azimuth
+        )
         os.makedirs(output_directory, exist_ok=True)
-        output_file = f"{output_directory}/merged_{particle_type.value}_zenith_{zenith.value}_azimuth_{azimuth.value}.dl2.h5"
-        # files = self.project_directories.get_dl2_mc_files(
-        #     zenith, azimuth, merged=False, particle_types=[particle_type]
-        # )[particle_type.value]
-        files = glob.glob(f"{self.project_directories.get_dl2_mc_directory(particle_type, zenith, azimuth)}/*.h5")
+        out_path = Path(
+            f"{output_directory}/merged_{particle_type.value}_zenith_{zenith.value}_azimuth_{azimuth.value}.dl2.h5"
+        )
+        if out_path.exists():
+            if not overwrite:
+                print(
+                    f"Output file {out_path} already exists, skipping, set overwrite=True to overwrite"
+                )
+                return
+            out_path.unlink()
+
+        mc_dir = self.project_directories.get_dl2_mc_directory(
+            particle_type, zenith, azimuth
+        )
+        files = sorted(
+            f
+            for f in glob.glob(f"{mc_dir}/*.h5")
+            if not f.endswith(".dl1.h5") and Path(f).resolve() != out_path.resolve()
+        )
         if len(files) > 1:
             print(
                 f"🔀 Merging DL2 {particle_type.value} files for zenith {zenith} and azimuth {azimuth}"
             )
-            cmd = f"ctapipe-merge {' '.join(files)} --output={output_file} --progress --MergeTool.skip_broken_files=True {'--overwrite' if overwrite else ''}"
-            print(f"Running : {cmd}")
-            result = os.system(cmd)
-            if result == 0:
-                # for model in [
-                #     self.direction_model,
-                #     self.energy_model,
-                #     self.type_model,
-                # ]:
-                #     model.update_merged_DL2_MC_files(
-                #         zenith, azimuth, output_file, particle_type
-                #     )
-                # self.direction_model.update_merged_DL2_MC_files(
-                #     zenith, azimuth, output_file, particle_type
-                # )
-                # self.energy_model.update_merged_DL2_MC_files(
-                #     zenith, azimuth, output_file, particle_type
-                # )
-                # self.type_model.update_merged_DL2_MC_files(
-                #     zenith, azimuth, output_file, particle_type
-                # )
-                print("Original files still exist and were not erased.")
-            else:
-                print(
-                    f"Error: Failed to merge gamma files for zenith {zenith} and azimuth {azimuth}"
+            if use_cwl:
+                cfg_path = merge_config
+                if cfg_path is None:
+                    cfg_path = f"{output_directory}/merge_config.json"
+                    with open(cfg_path, "w") as f:
+                        json.dump({"MergeTool": {"skip_broken_files": True}}, f)
+                cwl_inputs = {
+                    "input_files": [cwl_obj(f) for f in files],
+                    "output_filename": out_path.name,
+                    "config": cwl_obj(cfg_path),
+                    "strategy": merge_strategy,
+                    "provenance_log_filename": f"{out_path.stem}.provenance.log",
+                }
+                cmd = build_cwl_command(
+                    "merge_dl1.cwl",
+                    cwl_inputs,
+                    f"{output_directory}/merge_cwl_inputs_{out_path.stem}.yml",
+                    output_directory,
                 )
-        elif len(files) == 1:
-            # for model in [
-            #         self.direction_model,
-            #         self.energy_model,
-            #         self.type_model,
-            #     ]:
-            #         model.update_merged_DL2_MC_files(
-            #             zenith, azimuth, files[0], particle_type
-            #         )
-            cmd = f"cp {files[0]} {output_file}"
-            result = os.system(cmd)
-            assert result == 0, (
-                f"Error: Failed to copy file {files[0]} to {output_file}"
+            else:
+                cmd = [
+                    "ctapipe-merge",
+                    *files,
+                    f"--output={out_path}",
+                    f"--merge-strategy={merge_strategy}",
+                    "--progress",
+                    "--MergeTool.skip_broken_files=True",
+                    *(["--config", str(merge_config)] if merge_config else []),
+                    *(["--overwrite"] if overwrite else []),
+                ]
+            run_command(
+                cmd,
+                cluster_configuration=self.cluster_configuration,
+                job_name=f"merge_{out_path.stem}",
+                log_dir=output_directory,
             )
+            print("Original files still exist and were not erased.")
+        elif len(files) == 1:
+            shutil.copy2(files[0], out_path)
             print(
                 f"✅ There is a single {particle_type.value} file for zenith {zenith} and azimuth {azimuth}, file copied to 'merged'."
             )
@@ -1268,9 +1072,11 @@ class CTLearnTriModelManager:
                 ax = axs[i]
             else:
                 ax = axs
+            pt_alt = dl2_data[self.pointing_alt_key][0]
+            pt_az = dl2_data[self.pointing_az_key][0]
             ax.scatter(
-                dl2_data[self.pointing_alt_key][0] / np.pi * 180,
-                dl2_data[self.pointing_az_key][0] / np.pi * 180,
+                pt_alt.to_value(u.deg) if hasattr(pt_alt, "to_value") else pt_alt,
+                pt_az.to_value(u.deg) if hasattr(pt_az, "to_value") else pt_az,
                 color=get_color("ctlearn_accent_1"),
                 label="Array pointing",
                 marker="o",
@@ -2335,27 +2141,29 @@ class CTLearnTriModelManager:
         for ax, model in zip(
             axs, [self.direction_model, self.energy_model, self.type_model]
         ):
-            # print(f"{model.model_parameters_table['model_dir'][0]}/{model.model_nickname}*/training_log.csv")
+            base_dir = decode_str(model.model_parameters_table["model_dir"][0])
             training_logs = np.sort(
-                glob.glob(
-                    f"{model.model_parameters_table['model_dir'][0]}/{model.model_nickname}*/training_log.csv"
-                )
+                glob.glob(f"{base_dir}/{model.model_nickname}*/training_log.csv")
             )
             if len(training_logs) == 0:
-                # print(f"{model.model_parameters_table['model_dir'][0]}/{model.model_nickname}/{model.model_nickname}*/training_log.csv")
                 training_logs = np.sort(
-                    glob.glob(
-                        f"{model.model_parameters_table['model_dir'][0]}/{model.model_nickname}/{model.model_nickname}*/training_log.csv"
-                    )
+                    glob.glob(f"{base_dir}/{model.model_nickname}/{model.model_nickname}*/training_log.csv")
                 )
             # print(training_logs)
             losses_train = []
             losses_val = []
             for training_log in training_logs:
-                df = pd.read_csv(training_log)
+                try:
+                    df = pd.read_csv(training_log)
+                except pd.errors.EmptyDataError:
+                    continue
+                if "loss" not in df.columns or "val_loss" not in df.columns:
+                    continue
                 losses_train = np.concatenate((losses_train, df["loss"].to_numpy()))
                 losses_val = np.concatenate((losses_val, df["val_loss"].to_numpy()))
             epochs = np.arange(1, len(losses_train) + 1)
+            if len(epochs) == 0:
+                continue
             if len(epochs) > 1:
                 ax.plot(epochs, losses_train, label="Training", lw=2)
                 ax.plot(epochs, losses_val, label="Validation", ls="--")
@@ -3107,15 +2915,14 @@ class CTLearnTriModelManager:
 
         if zenith is None or azimuth is None:
             average_zenith = (
-                self.direction_model.validity.zenith_range[0] + self.validity.zenith_range[1]
+                self.direction_model.validity.zenith_range[0] + self.direction_model.validity.zenith_range[1]
             ) / 2
             average_azimuth = (
-                self.direction_model.validity.azimuth_range[0] + self.validity.azimuth_range[1]
+                self.direction_model.validity.azimuth_range[0] + self.direction_model.validity.azimuth_range[1]
             ) / 2
-            # return self.get_closest_IRF_data(average_zenith, average_azimuth, cuts)
             return self.project_directories.get_closest_irf_files(
-            zenith, azimuth, cuts
-        )
+                average_zenith, average_azimuth, cuts
+            )
 
         irf_files = self.project_directories.get_irf_files(zenith, azimuth, cuts)
         return irf_files
@@ -3415,13 +3222,16 @@ class CTLearnTriModelManager:
                 angular_separation = true_coords.separation(reco_coords).deg
                 data["angular_separation"] = angular_separation
 
+            energy_vals = (
+                data[self.reco_energy_key].to_value(u.TeV)
+                if hasattr(data[self.reco_energy_key], "to_value")
+                else data[self.reco_energy_key]
+            )
             masks = []
             for E_min, E_max, gcut, tcut in zip(
                 energy_low_gamma, energy_high_gamma, gammaness_cuts, theta_cuts
             ):
-                energy_mask = (data[self.reco_energy_key] > E_min) & (
-                    data[self.reco_energy_key] < E_max
-                )
+                energy_mask = (energy_vals > E_min) & (energy_vals < E_max)
                 gammaness_mask = data[self.gammaness_key] > gcut
                 if theta_cut:
                     theta_mask = data["angular_separation"] < tcut

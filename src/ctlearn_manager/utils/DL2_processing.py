@@ -96,12 +96,14 @@ def get_energy_dependent_mask_data(
         separation = data["angular_separation"]
 
         # Vectorized mask creation
+        energy_vals = energy.to_value(u.TeV) if hasattr(energy, "to_value") else energy
+        sep_vals = separation.to_value(u.deg) if hasattr(separation, "to_value") else separation
         mask = np.zeros(len(data), dtype=bool)
         for E_min, E_max, gcut, tcut in zip(energy_low, energy_high, gammaness_cuts, theta_cuts):
-            e_mask = (energy > E_min) & (energy < E_max)
+            e_mask = (energy_vals > E_min) & (energy_vals < E_max)
             g_mask = gammaness > gcut
             if theta_cut:
-                t_mask = separation < tcut
+                t_mask = sep_vals < tcut
                 mask |= (e_mask & g_mask & t_mask)
             else:
                 mask |= (e_mask & g_mask)
@@ -165,7 +167,7 @@ def load_one_worker(args):
             verbose=False,
         )
         if corresponding_model is None:
-            return i, False
+            return (i, None, None, None, None, None, None, None, None, False, 0, 0, 0)
     else:
         corresponding_model = CTLearnTriModelCollection.tri_models[0]
 
@@ -370,7 +372,7 @@ class DL2DataProcessor:
                 else f"{self.reconstruction_method}_tel"
             )
         else:
-            self.reco_field_suffix = self.reconstruction_method
+            self.reco_field_suffix = reco_field_suffix
         self.telescope_id = (
             self.CTLearnTriModelCollection.tri_models[0].telescope_ids
             if self.stereo
@@ -560,22 +562,25 @@ class DL2DataProcessor:
         return center_ra, center_dec
 
     def set_keys(self):
-        self.gammaness_key = (
-            f"{self.reco_field_suffix}_prediction"  # if self.CTLearn else "gammaness"
-        )
-        self.energy_key = (
-            f"{self.reco_field_suffix}_energy"  # if self.CTLearn else "reco_energy"
-        )
-        self.intensity_key = "hillas_intensity"  # if self.CTLearn else "intensity"
-        self.reco_alt_key = (
-            f"{self.reco_field_suffix}_alt"  # if self.CTLearn else "reco_alt"
-        )
-        self.reco_az_key = (
-            f"{self.reco_field_suffix}_az"  # if self.CTLearn else "reco_az"
-        )
-        self.pointing_alt_key = "altitude" #if self.CTLearn else "alt_tel"
-        self.pointing_az_key = "azimuth" #if self.CTLearn else "az_tel"
-        self.time_key = "time"  # if self.CTLearn else "dragon_time"
+        from .utils import DEFAULT_CTLEARN_PREFIXES
+
+        if self.CTLearn and self.reconstruction_method == "CTLearn":
+            self.gammaness_key = f"{DEFAULT_CTLEARN_PREFIXES['type']}_prediction"
+            self.energy_key = f"{DEFAULT_CTLEARN_PREFIXES['energy']}_energy"
+            dir_prefix = DEFAULT_CTLEARN_PREFIXES[
+                "skydirection" if self.stereo else "cameradirection"
+            ]
+            self.reco_alt_key = f"{dir_prefix}_alt"
+            self.reco_az_key = f"{dir_prefix}_az"
+        else:
+            self.gammaness_key = f"{self.reco_field_suffix}_prediction"
+            self.energy_key = f"{self.reco_field_suffix}_energy"
+            self.reco_alt_key = f"{self.reco_field_suffix}_alt"
+            self.reco_az_key = f"{self.reco_field_suffix}_az"
+        self.intensity_key = "hillas_intensity"
+        self.pointing_alt_key = "altitude"
+        self.pointing_az_key = "azimuth"
+        self.time_key = "time"
 
     def process_DL2_data(self):
         import concurrent.futures
